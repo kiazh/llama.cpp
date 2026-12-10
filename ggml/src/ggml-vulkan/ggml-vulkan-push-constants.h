@@ -244,6 +244,31 @@ struct vk_op_dsv4_hc_pre_push_constants {
     float scale;
 };
 
+// qwen4exp hc_mix up half: SCALE -> SILU -> MUL_MAT(q8_0) -> DSV4_HC_PRE (gated) in one dispatch
+struct vk_op_hc_up_pre_push_constants {
+    uint32_t n_embd;
+    uint32_t K;
+    uint32_t a_offset;
+    uint32_t lo_offset; uint32_t lo_stride;
+    uint32_t x_offset; uint32_t nbx0; uint32_t nbx1; uint32_t nbx2;
+    uint32_t d_offset; uint32_t nbd0; uint32_t nbd1;
+    float scale_lo;
+    float scale_out;
+};
+
+// qwen4exp hc_mix down half: RMS_NORM -> MUL -> RESHAPE -> RESHAPE -> MUL_MAT(q8_0), writing the MUL and the MUL_MAT
+struct vk_op_hc_down_norm_push_constants {
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t M;
+    uint32_t a_offset;
+    uint32_t x_offset;  uint32_t nbx1;  uint32_t nbx2;
+    uint32_t g_offset;  uint32_t nbg1;
+    uint32_t xn_offset; uint32_t nbxn1; uint32_t nbxn2;
+    uint32_t y_offset;  uint32_t nby1;
+    float eps;
+};
+
 struct vk_op_dsv4_hc_post_push_constants {
     uint32_t n_embd;
     uint32_t n_tokens;
@@ -819,7 +844,19 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    uint32_t state_inplace;    // write the new state over the input state (gated_delta_net.comp only)
+    // the prologue variant (gated_delta_net.comp with GDN_PROLOGUE), see ggml_vk_find_gdn_prologue
+    float eps_q, scale_q, eps_k, scale_k;
+    uint32_t pro_write;        // bit 0: store the normalized k, bit 1: the gate, bit 2: the beta
+    uint32_t ko1, ko2, ko3, go1, go2, go3, bo1, bo2, bo3; // their strides in floats
+    uint32_t k_n, g_n, b_n;    // and the tokens stored
+    // q and k share binding 0, alpha and beta binding 3, the three outputs binding 11: offsets in floats
+    uint32_t q_base, k_base, a_base, b_base, ko_base, go_base, bo_base;
+    // q, k and v share binding 0, dt, a and the output norm weight binding 1; the output norm's z token stride
+    uint32_t v_base, wdt_base, wa_base, wn_base, z2;
+    float eps_o;
 };
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 256);
 
 struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
@@ -1083,6 +1120,18 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
 
     GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
+// src0: q8_0 weights, src1: lo (the view SCALE reads), src2: x, dst: hc_pre output
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_hc_up_pre_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    const uint32_t a_misalign = get_misalign_bytes(ctx, src0);
+    GGML_ASSERT(a_misalign % ggml_type_size(src0->type) == 0);
+    p.a_offset  = a_misalign / ggml_type_size(src0->type);
+    p.lo_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+    p.x_offset  = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
+    p.d_offset  = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+
     GGML_UNUSED(src3);
 }
 

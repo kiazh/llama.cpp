@@ -77,6 +77,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <shared_mutex>
 #include <mutex>
 #include <future>
@@ -608,6 +609,26 @@ static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGM
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
+// rms_norm * gamma -> q8_0 matvec (qwen4exp hc_mix down half), for a few tokens; the normed x is an output too
+static constexpr std::initializer_list<ggml_op> hc_down_norm_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_down_norm_edges {
+    { 1, 0, 0 }, // mul->src[0]     == rms_norm
+    { 2, 0, 1 }, // reshape->src[0] == mul (2d)
+    { 3, 0, 2 }, // reshape->src[0] == reshape (3d, read by hc_pre)
+    { 4, 1, 2 }, // mul_mat->src[1] == reshape (2d)
+};
+
+// silu(scale*lo) -> q8_0 matvec -> gated hc_pre (qwen4exp hc_mix up half), for a few tokens
+static constexpr std::initializer_list<ggml_op> hc_up_pre_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_up_pre_edges {
+    { 1, 0, 0 }, // silu->src[0]    == scale
+    { 2, 1, 1 }, // mul_mat->src[1] == silu
+    { 3, 0, 2 }, // reshape->src[0] == mul_mat
+    { 4, 1, 3 }, // hc_pre->src[1]  == reshape (gate)
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
     { 2, 0, 1 }, // scale->src[0]   == sigmoid
@@ -1019,6 +1040,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_hc_up_pre_q8_0[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_hc_down_norm_q8_0[mul_mat_vec_max_cols];
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1043,6 +1066,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
+    vk_pipeline pipeline_gated_delta_net_pro[2]; // S_V 128, scalar gate, [replay]: the fused q/k norm and gate prologue
     vk_pipeline pipeline_gated_delta_net_cm[2];
     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
     vk_pipeline pipeline_gated_delta_net_cm_v128[2];
@@ -1341,6 +1365,27 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+// a GATED_DELTA_NET that does the ops in front of it (see ggml_vk_find_gdn_prologue): the raw inputs,
+// and the outputs of those ops that something else still reads (or nullptr)
+struct vk_gdn_prologue {
+    const ggml_tensor * q, * k, * alpha, * beta, * dt, * a;
+    // where the normalized k, the gate and beta go when something else reads them: element i of head h, token
+    // t < n, seq s at i + h*s1 + t*s2 + s*s3 floats into t (the op's own output, or the cache row a skipped CPY
+    // would have stored it in); t == nullptr: not stored
+    struct dest { const ggml_tensor * t; uint32_t s1, s2, s3, n; };
+    dest out[3];
+    float eps_q, scale_q, eps_k, scale_k;
+    const ggml_tensor * v;
+    // the output norm after it, when fused: y = RMS_NORM(out, eps_o) * w * SIGMOID(z), nullptr when not
+    const ggml_tensor * w, * z, * y;
+    float eps_o;
+    // or the norm goes over this op's own output, and the views its readers take of y are pointed there while
+    // the graph is recorded (when the allocator gave y memory this op still reads): view, its data there
+    bool y_dst;
+    struct view { ggml_tensor * t; void * data; ggml_tensor * view_src; size_t view_offs; };
+    std::vector<view> y_views;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1354,6 +1399,20 @@ struct ggml_backend_vk_context {
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+    // GATED_DELTA_NET nodes that write their new state over their input state, and the CPY nodes that
+    // would have stored it there (skipped), see ggml_vk_find_gdn_state_inplace
+    std::unordered_set<const ggml_tensor *> gdn_state_inplace;
+    // nodes another op already did: those CPYs, and the q/k norms and gate ops of a GATED_DELTA_NET with
+    // its prologue fused (see ggml_vk_find_gdn_prologue)
+    std::unordered_set<const ggml_tensor *> gdn_skip;
+    std::unordered_map<const ggml_tensor *, vk_gdn_prologue> gdn_prologue;
+    uint64_t gdn_graph_key = 0; // the graph those were found in (ggml_vk_graph_key), 0 for none
+    struct vk_gdn_graph_info {
+        std::unordered_set<const ggml_tensor *> state_inplace, skip;
+        std::unordered_map<const ggml_tensor *, vk_gdn_prologue> prologue;
+    };
+    std::unordered_map<uint64_t, vk_gdn_graph_info> gdn_graph_cache; // by ggml_vk_graph_key, other recent graphs
+    vk_buffer hc_down_scratch;  // hc_down_norm.comp: row-group counters (kept at 0 between dispatches), then partials
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};
@@ -1409,6 +1468,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_up_pre {};
+    bool fused_hc_down_norm {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

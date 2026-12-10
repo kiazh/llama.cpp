@@ -2051,6 +2051,13 @@ private:
         // initialize samplers
         if (task.need_sampling()) {
             try {
+                // optional cap keeps draft acceptance high when clients send a hot temperature
+                if (const char * clamp_env = getenv("LLAMA_CLAMP_TEMP")) {
+                    const float clamp_temp = std::stof(clamp_env);
+                    if (clamp_temp >= 0.0f && task.params.sampling.temp > clamp_temp) {
+                        task.params.sampling.temp = clamp_temp;
+                    }
+                }
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
