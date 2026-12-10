@@ -1586,7 +1586,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata) {
+    const void * wdata,
+    const bool use_iq1s_multi) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1599,6 +1600,39 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_1 = 16;
 
     float tmp[16];
+
+    // IQ1_S multi-column: rows in [ir1_start, ir1_end) all share this expert (matrix_rows grouping),
+    // so unpack each weight row once and apply it to a group of activation rows together.
+    if (use_iq1s_multi) {
+        for (int64_t ir1 = ir1_start; ir1 < ir1_end; ) {
+            const int64_t group = ir1_end - ir1 < 5 ? ir1_end - ir1 : 5;
+            const void * ys[5];
+            float * dsts[5];
+            for (int64_t g = 0; g < group; ++g) {
+                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + g);
+                const int id = row_mapping.i1;
+                const int64_t i11 = id % ne11;
+                const int64_t i12 = row_mapping.i2;
+                ys[g] = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                    ? (i11      + i12*ne11)*row_size
+                    : (i11*nb11 + i12*nb12));
+                dsts[g] = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
+            }
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+                float tmpm[5][16];
+                const int64_t nr0_blk = MIN(iir0 + blck_0, ir0_end) - iir0;
+                for (int64_t ir0 = iir0; ir0 < iir0 + nr0_blk; ++ir0) {
+                    ggml_vec_dot_iq1_s_q8_K_1xN((int) ne00, &tmpm[0][ir0 - iir0], blck_0, src0_cur + ir0*nb01, ys, (int) group);
+                }
+                for (int64_t g = 0; g < group; ++g) {
+                    memcpy(&dsts[g][iir0], tmpm[g], nr0_blk*sizeof(float));
+                }
+            }
+            ir1 += group;
+        }
+        return;
+    }
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
@@ -1709,6 +1743,12 @@ static void ggml_compute_forward_mul_mat_id(
 
     enum ggml_type    const vec_dot_type = type_traits_cpu[type].vec_dot_type;
     ggml_from_float_t const from_float   = type_traits_cpu[vec_dot_type].from_float;
+
+    // IQ1_S 1xN path: shared unpack across rows of one expert. Disable with GGML_IQ1S_1XN=0.
+    // Off under use_ref so backend-op tests compare it against the stock path.
+    const char * iq1s_1xn_env = getenv("GGML_IQ1S_1XN");
+    const bool use_iq1s_multi = type == GGML_TYPE_IQ1_S && vec_dot_type == GGML_TYPE_Q8_K && !params->use_ref &&
+        !(iq1s_1xn_env != NULL && strcmp(iq1s_1xn_env, "0") == 0);
 
     // TODO: a more efficient F16 x F16 path can be used here if ggml_prec_get_src(dst, 1) allows converting src1 to F16
     //       the code needs to be refactored to enable this (src1 is currently converted based on vec_dot_type alone)
@@ -1874,7 +1914,7 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont, wdata, use_iq1s_multi
             );
 
             if (nth >= nchunk0 * nchunk1) {

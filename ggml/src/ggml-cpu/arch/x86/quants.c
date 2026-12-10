@@ -3792,6 +3792,111 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
+// Multi-column IQ1_S dot on x86: unpack each weight block once, apply to nrc activation rows.
+// Per-row reduction order matches ggml_vec_dot_iq1_s_q8_K (AVX2) exactly: integer sumi and scalar
+// sumi1 accumulate per block in ascending order, float accum uses fmadd per block in ascending order,
+// final is hsum_float_8(accum) + IQ1S_DELTA * accum1. Interleaving rows does not change any per-row
+// sequence, so results are bit-identical to repeated stock nrc=1 calls on the AVX2 path.
+#if defined(__AVX2__) && defined(__BMI2__)
+#define GGML_IQ1S_1XN_UNPACK(q1b_1, q1b_2, qs, qh, ib) \
+    const uint64_t packed_idx1 = _pdep_u64(*(const uint32_t *)qs, 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib], 0x700070007000700ULL); \
+    const uint64_t packed_idx2 = _pdep_u64(*(const uint32_t *)(qs + 4), 0x00ff00ff00ff00ffULL) | _pdep_u64(qh[ib + 1], 0x700070007000700ULL); \
+    const uint16_t * idx1 = (const uint16_t *)(&packed_idx1); \
+    const uint16_t * idx2 = (const uint16_t *)(&packed_idx2); \
+    const __m256i q1b_1 = _mm256_set_epi64x(iq1s_grid[idx1[3]], iq1s_grid[idx1[2]], iq1s_grid[idx1[1]], iq1s_grid[idx1[0]]); \
+    const __m256i q1b_2 = _mm256_set_epi64x(iq1s_grid[idx2[3]], iq1s_grid[idx2[2]], iq1s_grid[idx2[1]], iq1s_grid[idx2[0]]);
+#elif defined(__AVX2__)
+#define GGML_IQ1S_1XN_UNPACK(q1b_1, q1b_2, qs, qh, ib) \
+    const __m256i q1b_1 = _mm256_set_epi64x(iq1s_grid[qs[3] | ((qh[ib+0] >> 1) & 0x700)], iq1s_grid[qs[2] | ((qh[ib+0] << 2) & 0x700)], \
+                                            iq1s_grid[qs[1] | ((qh[ib+0] << 5) & 0x700)], iq1s_grid[qs[0] | ((qh[ib+0] << 8) & 0x700)]); \
+    const __m256i q1b_2 = _mm256_set_epi64x(iq1s_grid[qs[7] | ((qh[ib+1] >> 1) & 0x700)], iq1s_grid[qs[6] | ((qh[ib+1] << 2) & 0x700)], \
+                                            iq1s_grid[qs[5] | ((qh[ib+1] << 5) & 0x700)], iq1s_grid[qs[4] | ((qh[ib+1] << 8) & 0x700)]);
+#endif
+
+#if defined(__AVX2__)
+#define GGML_IQ1S_1XN_AVX2(NRC) \
+static void ggml_vec_dot_iq1_s_q8_K_1x##NRC(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy) { \
+    assert(n % QK_K == 0); \
+    const block_iq1_s * GGML_RESTRICT x = vx; \
+    const int nb = n / QK_K; \
+    __m256 accum[NRC]; \
+    float accum1[NRC]; \
+    for (int rc = 0; rc < NRC; ++rc) { accum[rc] = _mm256_setzero_ps(); accum1[rc] = 0; } \
+    for (int i = 0; i < nb; ++i) { \
+        const block_q8_K * y[NRC]; \
+        const int8_t * q8[NRC]; \
+        for (int rc = 0; rc < NRC; ++rc) { y[rc] = ((const block_q8_K * const *) vy)[rc]; q8[rc] = y[rc][i].qs; } \
+        const uint8_t  * qs = x[i].qs; \
+        const uint16_t * qh = x[i].qh; \
+        __m256i sumi[NRC]; \
+        int sumi1[NRC]; \
+        for (int rc = 0; rc < NRC; ++rc) { sumi[rc] = _mm256_setzero_si256(); sumi1[rc] = 0; } \
+        for (int ib = 0; ib < QK_K/32; ib += 2) { \
+            GGML_IQ1S_1XN_UNPACK(q1b_1, q1b_2, qs, qh, ib) \
+            qs += 8; \
+            const int16_t ls1 = 2*((qh[ib+0] >> 12) & 7) + 1; \
+            const int16_t ls2 = 2*((qh[ib+1] >> 12) & 7) + 1; \
+            const __m256i ls1v = _mm256_set1_epi16(ls1); \
+            const __m256i ls2v = _mm256_set1_epi16(ls2); \
+            const int sign1 = qh[ib+0] & 0x8000 ? -1 : 1; \
+            const int sign2 = qh[ib+1] & 0x8000 ? -1 : 1; \
+            for (int rc = 0; rc < NRC; ++rc) { \
+                const __m256i q8b_1 = _mm256_loadu_si256((const __m256i *) q8[rc]); \
+                const __m256i q8b_2 = _mm256_loadu_si256((const __m256i *) (q8[rc] + 32)); \
+                q8[rc] += 64; \
+                const __m256i dot1 = mul_add_epi8(q1b_1, q8b_1); \
+                const __m256i dot2 = mul_add_epi8(q1b_2, q8b_2); \
+                const __m256i p1 = _mm256_madd_epi16(dot1, ls1v); \
+                const __m256i p2 = _mm256_madd_epi16(dot2, ls2v); \
+                sumi[rc] = _mm256_add_epi32(sumi[rc], _mm256_add_epi32(p1, p2)); \
+                sumi1[rc] += (y[rc][i].bsums[2*ib+0] + y[rc][i].bsums[2*ib+1]) * sign1 * ls1 \
+                           + (y[rc][i].bsums[2*ib+2] + y[rc][i].bsums[2*ib+3]) * sign2 * ls2; \
+            } \
+        } \
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d); \
+        for (int rc = 0; rc < NRC; ++rc) { \
+            const float d = y[rc][i].d * xd; \
+            accum[rc] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[rc]), accum[rc]); \
+            accum1[rc] += d * sumi1[rc]; \
+        } \
+    } \
+    for (int rc = 0; rc < NRC; ++rc) { \
+        s[rc*bs] = hsum_float_8(accum[rc]) + IQ1S_DELTA * accum1[rc]; \
+    } \
+}
+GGML_IQ1S_1XN_AVX2(2)
+GGML_IQ1S_1XN_AVX2(3)
+GGML_IQ1S_1XN_AVX2(4)
+GGML_IQ1S_1XN_AVX2(5)
+#undef GGML_IQ1S_1XN_AVX2
+#endif
+
+void ggml_vec_dot_iq1_s_q8_K_1xN(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy, int nrc) {
+    assert(n % QK_K == 0);
+    assert(nrc >= 1);
+
+    while (nrc > 0) {
+        const int chunk = nrc > 5 ? 5 : nrc;
+#if defined(__AVX2__)
+        switch (chunk) {
+            case 1:  ggml_vec_dot_iq1_s_q8_K(n, s, bs, vx, 0, vy[0], 0, 1); break;
+            case 2:  ggml_vec_dot_iq1_s_q8_K_1x2(n, s, bs, vx, vy); break;
+            case 3:  ggml_vec_dot_iq1_s_q8_K_1x3(n, s, bs, vx, vy); break;
+            case 4:  ggml_vec_dot_iq1_s_q8_K_1x4(n, s, bs, vx, vy); break;
+            default: ggml_vec_dot_iq1_s_q8_K_1x5(n, s, bs, vx, vy); break;
+        }
+#else
+        ggml_vec_dot_iq1_s_q8_K_1xN_generic(n, s, bs, vx, vy, chunk);
+#endif
+        if (nrc <= 5) {
+            break;
+        }
+        nrc -= 5;
+        vy  += 5;
+        s   += 5*bs;
+    }
+}
+
 void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);

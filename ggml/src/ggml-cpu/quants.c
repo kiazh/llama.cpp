@@ -1238,6 +1238,64 @@ void ggml_vec_dot_iq1_s_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     *s = sumf;
 }
 
+// Scalar reference for the multi-column IQ1_S dot. Supports 1 <= nrc <= 5.
+// Reduction order per row matches ggml_vec_dot_iq1_s_q8_K_generic exactly:
+// integer sums accumulate in block/sub-block order, float sum over blocks in order.
+void ggml_vec_dot_iq1_s_q8_K_1xN_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy, int nrc) {
+    assert(n % QK_K == 0);
+    assert(nrc >= 1 && nrc <= 5);
+
+    const block_iq1_s * GGML_RESTRICT x = vx;
+
+    const int nb = n / QK_K;
+
+    float sumf[5] = {0, 0, 0, 0, 0};
+    for (int i = 0; i < nb; i++) {
+        const block_q8_K * y[5];
+        const int8_t * q8[5];
+        for (int rc = 0; rc < nrc; ++rc) {
+            y[rc]  = ((const block_q8_K * const *) vy)[rc];
+            q8[rc] = y[rc][i].qs;
+        }
+
+        const uint8_t  * qs = x[i].qs;
+        const uint16_t * qh = x[i].qh;
+
+        int sumi[5]  = {0, 0, 0, 0, 0};
+        int sumi1[5] = {0, 0, 0, 0, 0};
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const int ls    = 2*((qh[ib] >> 12) & 7) + 1;
+            const int delta = qh[ib] & 0x8000 ? -1 : 1;
+            int lsum[5] = {0, 0, 0, 0, 0};
+            for (int l = 0; l < 4; ++l) {
+                const int8_t * grid = (const int8_t *)(iq1s_grid + (qs[l] | (((qh[ib] >> 3*l) & 7) << 8)));
+                for (int j = 0; j < 8; ++j) {
+                    for (int rc = 0; rc < nrc; ++rc) {
+                        lsum[rc] += q8[rc][j] * grid[j];
+                    }
+                }
+                for (int rc = 0; rc < nrc; ++rc) {
+                    q8[rc] += 8;
+                }
+            }
+            for (int rc = 0; rc < nrc; ++rc) {
+                sumi[rc]  += ls * lsum[rc];
+                sumi1[rc] += ls * delta * (y[rc][i].bsums[2*ib+0] + y[rc][i].bsums[2*ib+1]);
+            }
+            qs += 4;
+        }
+
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
+        for (int rc = 0; rc < nrc; ++rc) {
+            sumf[rc] += xd * y[rc][i].d * (sumi[rc] + IQ1S_DELTA * sumi1[rc]);
+        }
+    }
+
+    for (int rc = 0; rc < nrc; ++rc) {
+        s[rc*bs] = sumf[rc];
+    }
+}
+
 void ggml_vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
