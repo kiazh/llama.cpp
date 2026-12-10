@@ -1673,6 +1673,17 @@ json oaicompat_chat_params_parse(
         }
     }
 
+    // optional: force thinking off (keeps draft acceptance high) unless the request
+    // explicitly asks for extra-high reasoning, which is honored as an opt-in
+    if (const char * force_env = getenv("LLAMA_FORCE_NO_THINKING")) {
+        const std::string effort = json_value(inputs.chat_template_kwargs, "reasoning_effort", std::string(""));
+        if (std::string(force_env) == "1" && effort.find("xhigh") == std::string::npos) {
+            inputs.enable_thinking = false;
+            inputs.chat_template_kwargs["enable_thinking"] = "false";
+            inputs.chat_template_kwargs["reasoning_effort"] = json("off").dump();
+        }
+    }
+
     inputs.force_pure_content = opt.force_pure_content;
 
     // Apply chat template to the list of messages
