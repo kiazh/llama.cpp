@@ -5474,8 +5474,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                                                 eInternallySynchronizedKHR :
                                                 vk::DeviceQueueCreateFlags();
 
+        const uint32_t n_compute_queues = (getenv("GGML_VK_FILL_TRANSFER") != nullptr &&
+                                           queue_family_props[compute_queue_family_index].queueCount >= 2) ? 2 : 1;
         if (compute_queue_family_index != transfer_queue_family_index) {
-            device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, 1, priorities});
+            device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, n_compute_queues, priorities});
             device_queue_create_infos.push_back({queue_flags, transfer_queue_family_index, 1, priorities + 1});
         } else if(!device->single_queue) {
             device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, 2, priorities});
@@ -5955,6 +5957,10 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->transfer_queue = ggml_vk_create_queue(device, transfer_queue_family_index, transfer_queue_index, { vk::PipelineStageFlagBits::eTransfer }, true);
 
             device->async_use_transfer_queue = prefers_transfer_queue || (getenv("GGML_VK_ASYNC_USE_TRANSFER_QUEUE") != nullptr);
+
+            if (n_compute_queues >= 2) {
+                device->fill_queue = ggml_vk_create_queue(device, compute_queue_family_index, 1, {vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer}, false);
+            }
         } else {
             device->transfer_queue = ggml_vk_create_aliased_queue(device, device->compute_queue);
 
@@ -6586,6 +6592,9 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
 
         ctx->transfer_cmd_pool.init(ctx->device, ctx->device->transfer_queue.get());
     }
+    if (ctx->device->fill_queue != nullptr) {
+        ctx->fill_cmd_pool.init(ctx->device, ctx->device->fill_queue.get());
+    }
 
     if (vk_perf_logger_enabled) {
         ctx->perf_logger = std::unique_ptr<vk_perf_logger>(new vk_perf_logger(ctx->device));
@@ -6925,9 +6934,13 @@ vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
         ggml_vk_ctx_begin(ctx->device, result);
     }
 
-    if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+    // never add the transfer wait to the context that signaled a pending fill:
+    // its submission would wait on the fill that waits on its signal (deadlock)
+    const bool is_fill_signaler = ctx->fill_signal_ctx.lock() == result;
+    if (!is_fill_signaler && ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
         result->s->wait_semaphores.push_back(ctx->transfer_semaphore);
         ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+        ctx->fill_signal_ctx.reset();
     }
 
     return result;
@@ -6964,6 +6977,41 @@ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
 
     ggml_vk_submit(cpy_ctx, {});
     ctx->transfer_ctx.reset();
+    return true;
+}
+
+vk_context ggml_vk_get_fill_ctx(ggml_backend_vk_context * ctx) {
+    vk_context result;
+    if (!ctx->fill_ctx.expired()) {
+        result = ctx->fill_ctx.lock();
+    } else {
+        result = ggml_vk_create_context(ctx, ctx->fill_cmd_pool);
+
+        ctx->fill_ctx = result;
+        ggml_vk_ctx_begin(ctx->device, result);
+    }
+
+    return result;
+}
+
+bool ggml_vk_submit_fill_ctx(ggml_backend_vk_context * ctx) {
+    if (ctx->device->fill_queue == nullptr || ctx->fill_ctx.expired()) {
+        return false;
+    }
+
+    vk_context fill_ctx = ctx->fill_ctx.lock();
+
+    ggml_vk_ctx_end(fill_ctx);
+
+    for (auto & cpy : fill_ctx->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+
+    ctx->transfer_semaphore.value++;
+    fill_ctx->seqs.back().back().signal_semaphores.push_back(ctx->transfer_semaphore);
+
+    ggml_vk_submit(fill_ctx, {});
+    ctx->fill_ctx.reset();
     return true;
 }
 
@@ -9610,7 +9658,7 @@ static void ggml_vk_internal_cache_book(ggml_backend_vk_context * ctx, vk_contex
         pc, {1, 1, 1});
 }
 
-static void ggml_vk_internal_cache_fill(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+static void ggml_vk_internal_cache_fill(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst, ggml_cgraph * cgraph, int node_idx) {
 
     const ggml_tensor * rows = dst->src[1];
     const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
@@ -9631,6 +9679,35 @@ static void ggml_vk_internal_cache_fill(ggml_backend_vk_context * ctx, vk_contex
         (uint32_t) dst->ne[0],
         (uint32_t) (rows->nb[dim] / 4),
     };
+
+    // GGML_VK_FILL_TRANSFER=1: copy on the transfer queue, overlapping the
+    // hit-pass matmuls: signal the compute ctx, submit it, dispatch the fill
+    // on the transfer ctx waiting on the signal, submit it; the next compute
+    // ctx waits on the transfer semaphore via ggml_vk_get_compute_ctx.
+    static const bool fill_transfer = getenv("GGML_VK_FILL_TRANSFER") != nullptr;
+    if (fill_transfer && ctx->device->async_use_transfer_queue && ctx->device->fill_queue != nullptr) {
+        // signal the current compute batch, record the fill on the fill queue
+        // waiting on it, and let the dispatch loop submit the compute batch
+        // right after this node (force_submit_next) so segment tracking agrees
+        vk_semaphore * tl = ggml_vk_create_timeline_semaphore(ctx);
+        tl->value++;
+        subctx->s->signal_semaphores.push_back(*tl);
+        ctx->fill_signal_ctx = subctx;
+
+        vk_context fctx = ggml_vk_get_fill_ctx(ctx);
+        fctx->s->wait_semaphores.push_back(*tl);
+        ggml_vk_dispatch_pipeline(ctx, fctx, pipeline,
+            {
+                ggml_vk_tensor_subbuffer(ctx, dst),
+                host_sub,
+                ggml_vk_tensor_subbuffer(ctx, rows),
+            },
+            pc, {8, 1, 1});
+        ggml_vk_submit_fill_ctx(ctx);
+        ctx->fill_pending.push_back(dst);
+        return;
+    }
+
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {
             ggml_vk_tensor_subbuffer(ctx, dst),
@@ -15372,7 +15449,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         } else if (id != nullptr && strcmp(id, "ggml_internal_cache_book") == 0) {
             ggml_vk_internal_cache_book(ctx, compute_ctx, node);
         } else if (id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0) {
-            ggml_vk_internal_cache_fill(ctx, compute_ctx, node);
+            ggml_vk_internal_cache_fill(ctx, compute_ctx, node, cgraph, node_idx);
         } else {
             return false;
         }
@@ -15475,6 +15552,9 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);
     if (ctx->device->async_use_transfer_queue) {
         ggml_vk_command_pool_cleanup(ctx->device, ctx->transfer_cmd_pool);
+    if (ctx->device->fill_queue != nullptr) {
+        ggml_vk_command_pool_cleanup(ctx->device, ctx->fill_cmd_pool);
+    }
     }
 
     ctx->binary_semaphore_idx = 0;
@@ -15549,6 +15629,9 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
 
         ctx->transfer_cmd_pool.destroy(ctx->device->device);
+    if (ctx->device->fill_queue != nullptr) {
+        ctx->fill_cmd_pool.destroy(ctx->device->device);
+    }
     }
     if (vk_perf_logger_enabled) {
         ctx->perf_logger->print_timings(true);
@@ -17687,6 +17770,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         first_node_in_batch = true;
         submitted_nodes = 0;
         batch_flops = 0;
+        ctx->fill_pending.clear();
         if (submit_count < 3) {
             flops_per_submit *= 2;
         }
@@ -17702,8 +17786,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto node_flops = ggml_vk_get_node_flops(cgraph->nodes[i]);
             total_flops += node_flops;
 
-            // Flush the current batch before recording a node that would push it over the flop threshold
-            if (flops_per_submit != 0 && submitted_nodes > 0 && batch_flops + node_flops >= flops_per_submit) {
+            // Flush the current batch before recording a node that would push it over the flop threshold,
+            // or before the first node that reads a moe-cache fill result (its batch then waits on the fill queue)
+            bool reads_fill_now = false;
+            if (!ctx->fill_pending.empty()) {
+                const ggml_tensor * cur = cgraph->nodes[i];
+                for (int j = 0; j < GGML_MAX_SRC && !reads_fill_now; ++j) {
+                    for (const ggml_tensor * s = cur->src[j]; s != nullptr; s = s->view_src) {
+                        reads_fill_now |= std::find(ctx->fill_pending.begin(), ctx->fill_pending.end(), s) != ctx->fill_pending.end();
+                    }
+                }
+            }
+            if (submitted_nodes > 0 && ((flops_per_submit != 0 && batch_flops + node_flops >= flops_per_submit) || reads_fill_now)) {
                 vk_context flush_ctx = ggml_vk_get_compute_ctx(ctx);
                 ggml_vk_ctx_end(flush_ctx);
                 flush_ctx->exit_tensor_idx = -1;
