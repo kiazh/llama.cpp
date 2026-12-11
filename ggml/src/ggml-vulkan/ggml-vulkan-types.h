@@ -779,7 +779,6 @@ struct vk_device_struct {
     vk_device_architecture architecture;
     std::unique_ptr<vk_queue> compute_queue;
     std::unique_ptr<vk_queue> transfer_queue;
-    std::unique_ptr<vk_queue> fill_queue; // optional second compute queue for moe-cache fill
     bool single_queue;
     bool support_async;
     bool async_use_transfer_queue;
@@ -1421,7 +1420,6 @@ struct ggml_backend_vk_context {
     vk_buffer hc_down_scratch;  // hc_down_norm.comp: row-group counters (kept at 0 between dispatches), then partials
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
-    std::vector<ggml_tensor *> fill_pending; // moe-cache fill results not yet waited on by a compute batch
     bool almost_ready_fence_pending {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
@@ -1447,8 +1445,6 @@ struct ggml_backend_vk_context {
     vk_context_ref compute_ctx;
 
     vk_context_ref transfer_ctx;
-    vk_context_ref fill_ctx;
-    vk_context_ref fill_signal_ctx; // compute ctx that signaled the pending fill queue work
     vk_semaphore transfer_semaphore;
     uint64_t transfer_semaphore_last_submitted {};
 
@@ -1464,7 +1460,6 @@ struct ggml_backend_vk_context {
 
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
-    vk_command_pool fill_cmd_pool;
 
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
