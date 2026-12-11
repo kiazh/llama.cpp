@@ -2444,6 +2444,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         logits = probs_in;
     }
 
+    // the guess of the next layer's experts is computed before the lookup of this layer, see llama_moe_cache::build_prefetch
+    if (moe_cache != nullptr) {
+        moe_cache->build_prefetch(*this, il, probs_in == nullptr && selected_experts_in == nullptr ? cur : nullptr);
+    }
+
     if (gate_inp_b) {
         logits = ggml_add(ctx0, logits, gate_inp_b);
         cb(logits, "ffn_moe_logits_biased", il);

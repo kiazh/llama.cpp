@@ -289,6 +289,9 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
+    // GGML_TYPE_Q2_0 (2.25 bpw) is implemented but NOT enabled as a KV type: full q2_0 scored
+    // 6/8 on the CPU code gate, and V-only q2_0 on Vulkan scored 1/8 (the FA q2_0 path lacks
+    // dequant_transpose and produces garbage). Evidence: code-q2cpu.tsv, code-vonlyq2.tsv.
 };
 
 ggml_type common_parse_kv_cache_type(const std::string & s) {

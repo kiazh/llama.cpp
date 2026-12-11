@@ -243,8 +243,20 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
                                                            vk::MemoryPropertyFlagBits::eDeviceLocal,
                                                            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
             } else {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                           vk::MemoryPropertyFlagBits::eDeviceLocal});
+                // Large buffers ask for device-local FIRST. A host-visible allocation is legally
+                // demotable by WDDM to system memory under a per-process residency budget, and that
+                // shows up as a sudden multi-fold decode collapse rather than a graceful slowdown
+                // (llama.cpp #33498: 7.5-8.5 GB resident on a 12 GB card with 1 GiB blocks, while
+                // VRAM is nominally free). Host-visible stays as the fallback so a load that needs
+                // it still succeeds, and small buffers keep host-visible because the CPU writes
+                // them often and a staging copy for those is pure loss.
+                if (size > (size_t)(512ull << 20)) {
+                    buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
+                                                               vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+                } else {
+                    buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                               vk::MemoryPropertyFlagBits::eDeviceLocal});
+                }
             }
         }
     } catch (const vk::SystemError& e) {
