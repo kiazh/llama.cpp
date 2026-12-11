@@ -3698,7 +3698,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_TQ1_0], "mul_mat_vec_id_tq1_0_f32",     arr_dmmv_id_tq1_0_f32_f32_len[reduc16],   arr_dmmv_id_tq1_0_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_TQ2_0], "mul_mat_vec_id_tq2_0_f32",     arr_dmmv_id_tq2_0_f32_f32_len[reduc16],   arr_dmmv_id_tq2_0_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_S],   "mul_mat_vec_id_iq1_s_f32",   arr_dmmv_id_iq1_s_f32_f32_len[reduc16],   arr_dmmv_id_iq1_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_grouped_iq1_s_f32[w], "mul_mat_vec_id_grouped_iq1_s_f32", arr_dmmv_id_grouped_iq1_s_f32_len[reduc16], arr_dmmv_id_grouped_iq1_s_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 16}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
         if (w == DMMV_WG_SIZE_SUBGROUP) {
             ggml_vk_create_pipeline(device, device->pipeline_internal_cache_assign, "internal_cache_assign", internal_cache_assign_len, internal_cache_assign_data, "main", 8, sizeof(vk_cache_assign_push_constants), {1, 1, 1}, {256}, 1);
             ggml_vk_create_pipeline(device, device->pipeline_internal_cache_book, "internal_cache_book", internal_cache_book_len, internal_cache_book_data, "main", 5, sizeof(vk_cache_book_push_constants), {1, 1, 1}, {256}, 1);
@@ -9235,23 +9234,6 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         to_fp16_vk_1 = ggml_vk_get_to_fp16(ctx, src1->type);
     }
 
-    // grouped expert dispatch (GGML_VK_GROUPED_ID=1): one dispatch per expert, IQ1_S only, no SCALE fusion
-    static const bool grouped_id_env = getenv("GGML_VK_GROUPED_ID") != nullptr;
-    bool use_grouped = false;
-    if (grouped_id_env && ctx->device->vendor_id == VK_VENDOR_ID_AMD && src0->type == GGML_TYPE_IQ1_S &&
-        src1->type == GGML_TYPE_F32 && !y_non_contig && ne11 > 1 && ne11 <= 16) {
-        use_grouped = true;
-        for (int i = 1; i <= ctx->num_additional_fused_ops; ++i) {
-            if (cgraph->nodes[node_idx + i]->op == GGML_OP_MUL) {
-                use_grouped = false;
-                break;
-            }
-        }
-        if (use_grouped) {
-            quantize_y = false;
-        }
-    }
-
     // Check for mmq first
     vk_pipeline dmmv = quantize_y ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, GGML_TYPE_Q8_1, ne20, ne00) : nullptr;
     vk_pipeline to_q8_1 = nullptr;
@@ -9260,15 +9242,6 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         // Fall back to f16 dequant mul mat
         dmmv = ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, src1->type, ne20, ne00);
         quantize_y = false;
-    }
-
-    if (use_grouped) {
-        vk_pipeline gp = ctx->device->pipeline_dequant_mul_mat_vec_id_grouped_iq1_s_f32[DMMV_WG_SIZE_SUBGROUP];
-        if (gp != nullptr) {
-            dmmv = gp;
-        } else {
-            use_grouped = false;
-        }
     }
 
     if (quantize_y) {
@@ -9321,7 +9294,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         if (quantize_y) {
             ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
         }
-        ggml_pipeline_request_descriptor_sets(ctx, dmmv, use_grouped ? 1 : nei1);
+        ggml_pipeline_request_descriptor_sets(ctx, dmmv, nei1);
     }
 
     vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
@@ -9432,12 +9405,13 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         }
     }
 
-    if (use_grouped) {
+    // Loop over the batch dimension
+    for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
         const vk_mat_vec_id_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
             stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
             fusion_flags,
-            (uint32_t)nei0, (uint32_t)ne11, 0, nbi1
+            (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
         };
         ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
             {
@@ -9448,27 +9422,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
                 d_F1,
                 d_ids,
             },
-            pc, { groups_x, (uint32_t)src0->ne[2], groups_z });
-    } else {
-        // Loop over the batch dimension
-        for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
-            const vk_mat_vec_id_push_constants pc = {
-                (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
-                stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
-                fusion_flags,
-                (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
-            };
-            ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
-                {
-                    d_X,
-                    d_Y,
-                    d_D,
-                    d_F0,
-                    d_F1,
-                    d_ids,
-                },
-                pc, { groups_x, (uint32_t)nei0, groups_z });
-        }
+            pc, { groups_x, (uint32_t)nei0, groups_z });
     }
 
     if (x_non_contig) {
