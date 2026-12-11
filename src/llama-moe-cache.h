@@ -61,10 +61,6 @@ public:
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
-    // 0. optional, before the lookup: guess the experts of layer il + 1 from the router input of layer il, for LLAMA_MOE_CACHE_PREFETCH
-    //    the copy callback of layer il reads the guess and uploads the guessed misses on a second stream while layer il computes
-    void build_prefetch(const llm_graph_context & g, int32_t il, ggml_tensor * router_in) const;
-
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,

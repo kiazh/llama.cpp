@@ -1,0 +1,45 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout (binding = 0) readonly buffer FILLS {int data_fills[];};
+layout (binding = 1) readonly buffer HOST {uint data_host[];};
+layout (binding = 2) buffer ROWS {uint data_rows[];};
+
+layout (push_constant) uniform PC {
+    uint n;
+    uint row_words;
+} p;
+
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x;
+    const uint di = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    const int n = int(p.n);
+
+    for (int k = 0; k < n; ++k) {
+        const int src_row = data_fills[n + k];
+        if (src_row < 0) {
+            continue;
+        }
+        const uint dst_off = uint(data_fills[k]) * p.row_words;
+        const uint src_off = uint(src_row) * p.row_words;
+
+        uint i = i0;
+        for (; i + 3 * di < p.row_words; i += 4 * di) {
+            const uint a0 = data_host[src_off + i + 0 * di];
+            const uint a1 = data_host[src_off + i + 1 * di];
+            const uint a2 = data_host[src_off + i + 2 * di];
+            const uint a3 = data_host[src_off + i + 3 * di];
+            data_rows[dst_off + i + 0 * di] = a0;
+            data_rows[dst_off + i + 1 * di] = a1;
+            data_rows[dst_off + i + 2 * di] = a2;
+            data_rows[dst_off + i + 3 * di] = a3;
+        }
+        for (; i < p.row_words; i += di) {
+            data_rows[dst_off + i] = data_host[src_off + i];
+        }
+    }
+}

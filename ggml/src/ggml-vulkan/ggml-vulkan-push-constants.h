@@ -123,6 +123,31 @@ struct vk_mat_vec_id_push_constants {
     uint32_t nbi1;
 };
 
+struct vk_cache_assign_push_constants {
+    uint32_t il;
+    uint32_t n_slots;
+    uint32_t n_class;
+    uint32_t n_expert;
+    uint32_t n_layer;
+    uint32_t n_ids;
+    uint32_t n_tokens;
+    uint32_t n_decay;
+};
+
+struct vk_cache_book_push_constants {
+    uint32_t il;
+    uint32_t n_slots;
+    uint32_t n_class;
+    uint32_t n_expert;
+    uint32_t n_layer;
+    uint32_t n_decay;
+};
+
+struct vk_cache_fill_push_constants {
+    uint32_t n;
+    uint32_t row_words;
+};
+
 struct vk_flash_attn_push_constants {
     uint32_t N;
     uint32_t KV;

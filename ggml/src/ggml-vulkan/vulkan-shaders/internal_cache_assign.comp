@@ -1,0 +1,222 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout (binding = 0) readonly buffer IDS {int data_ids[];};
+layout (binding = 1) buffer MAP {int data_map[];};
+layout (binding = 2) buffer LRU {int data_lru[];};
+layout (binding = 3) buffer CRF {float data_crf[];};
+layout (binding = 4) buffer LASTUSE {int64_t data_last_use[];};
+layout (binding = 5) buffer CLOCK {int64_t data_clock[];};
+layout (binding = 6) readonly buffer DECAY {float data_decay[];};
+layout (binding = 7) buffer DST {int data_dst[];};
+
+layout (push_constant) uniform PC {
+    uint il;
+    uint n_slots;
+    uint n_class;
+    uint n_expert;
+    uint n_layer;
+    uint n_ids;
+    uint n_tokens;
+    uint n_decay;
+} p;
+
+// lru layout: key_of [0,n_slots), prev, next, list_of, head [n_class], tail, n_filled, log...
+int key_of(int s) { return data_lru[s]; }
+
+shared int s_slot[BLOCK_SIZE];
+shared int s_first[BLOCK_SIZE];
+shared int s_uniq[1024];
+shared int s_pos[1024];
+shared int s_miss[1024];
+shared int s_ids[1024];
+shared int sh_nuniq;
+shared int sh_nmiss;
+
+void cache_move(int s, int c) {
+    const int head_off = 4 * int(p.n_slots);
+    const int tail_off = head_off + int(p.n_class);
+    const int prev_off = int(p.n_slots);
+    const int next_off = 2 * int(p.n_slots);
+    const int list_off = 3 * int(p.n_slots);
+    const int from = data_lru[list_off + s];
+    if (from == c && s == data_lru[tail_off + from]) {
+        return;
+    }
+    if (data_lru[prev_off + s] >= 0) {
+        data_lru[next_off + data_lru[prev_off + s]] = data_lru[next_off + s];
+    } else {
+        data_lru[head_off + from] = data_lru[next_off + s];
+    }
+    if (data_lru[next_off + s] >= 0) {
+        data_lru[prev_off + data_lru[next_off + s]] = data_lru[prev_off + s];
+    } else {
+        data_lru[tail_off + from] = data_lru[prev_off + s];
+    }
+    data_lru[prev_off + s] = data_lru[tail_off + c];
+    data_lru[next_off + s] = -1;
+    if (data_lru[tail_off + c] >= 0) {
+        data_lru[next_off + data_lru[tail_off + c]] = s;
+    } else {
+        data_lru[head_off + c] = s;
+    }
+    data_lru[tail_off + c] = s;
+    data_lru[list_off + s] = c;
+}
+
+void cache_use(int key) {
+    const int64_t d = data_clock[p.il] - data_last_use[key];
+    data_crf[key] = fma(data_crf[key], d < int64_t(p.n_decay) ? data_decay[int(d)] : 0.0f, 1.0f);
+    data_last_use[key] = data_clock[p.il];
+}
+
+int class_of(int key) {
+    const float crf = data_crf[key];
+    int c = 0;
+    for (int i = 1; i < int(p.n_class); ++i) {
+        c += crf >= data_decay[p.n_decay + i] ? 1 : 0;
+    }
+    return c;
+}
+
+int victim(int il) {
+    const int head_off = 4 * int(p.n_slots);
+    const int next_off = 2 * int(p.n_slots);
+    int64_t best_score = -1;
+    int best_slot = -1;
+    for (int c = 0; c < int(p.n_class); ++c) {
+        int s = data_lru[head_off + c];
+        while (s >= 0) {
+            const int key = key_of(s);
+            if (key < 0 || key / int(p.n_expert) != il || s_slot[key % int(p.n_expert)] == -2) {
+                break;
+            }
+            s = data_lru[next_off + s];
+        }
+        if (s < 0) {
+            continue;
+        }
+        const int key = key_of(s);
+        if (key < 0) {
+            return s;
+        }
+        const int64_t score = (data_clock[key / int(p.n_expert)] - data_last_use[key]) << (int(p.n_class) - 1 - c);
+        if (score > best_score) {
+            best_score = score;
+            best_slot = s;
+        }
+    }
+    return best_slot;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const int il = int(p.il);
+    const int n_ids = int(p.n_ids);
+    const int log_off = 4 * int(p.n_slots) + 2 * int(p.n_class) + 1;
+
+    for (int e = int(tid); e < int(p.n_expert); e += int(BLOCK_SIZE)) {
+        s_slot[e] = -2;
+        s_first[e] = 0;
+    }
+    barrier();
+
+    const int map_off = il * int(p.n_expert);
+    for (int i = int(tid); i < n_ids; i += int(BLOCK_SIZE)) {
+        const int e = data_ids[i];
+        s_ids[i] = e;
+        s_slot[e] = data_map[map_off + e];
+        data_dst[n_ids + i] = -1;
+    }
+    barrier();
+
+    if (tid == 0) {
+        int n = 0;
+        for (int i = 0; i < n_ids; ++i) {
+            const int e = s_ids[i];
+            if (s_first[e] == 0) {
+                s_uniq[n] = e;
+                s_pos[n] = i;
+                s_first[e] = ++n;
+            }
+        }
+        sh_nuniq = n;
+    }
+    barrier();
+
+    for (int k = int(tid); k < sh_nuniq; k += int(BLOCK_SIZE)) {
+        if (s_slot[s_uniq[k]] < 0) {
+            cache_use(il * int(p.n_expert) + s_uniq[k]);
+        }
+    }
+    barrier();
+
+    if (tid == 0) {
+        int n = 0;
+        int n_hit = 0;
+        for (int k = 0; k < sh_nuniq; ++k) {
+            const int s = s_slot[s_uniq[k]];
+            if (s < 0) {
+                s_miss[n++] = k;
+            } else {
+                data_lru[log_off + 3 + 2 * n_hit + 0] = s_uniq[k];
+                data_lru[log_off + 3 + 2 * n_hit + 1] = s;
+                n_hit++;
+            }
+        }
+        for (int i = 1; i < n; ++i) {
+            const int k = s_miss[i];
+            int j = i;
+            for (; j > 0 && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
+                s_miss[j] = s_miss[j - 1];
+            }
+            s_miss[j] = k;
+        }
+        sh_nmiss = n;
+    }
+    barrier();
+
+    if (tid == 0) {
+        const int nf_off = 4 * int(p.n_slots) + 2 * int(p.n_class);
+        for (int i = 0; i < sh_nmiss; ++i) {
+            const int k = s_miss[i];
+            const int e = s_uniq[k];
+            const int v = victim(il);
+            if (v >= 0) {
+                if (data_lru[v] >= 0) {
+                    data_map[data_lru[v]] = -1;
+                } else {
+                    data_lru[nf_off]++;
+                }
+                data_lru[v] = il * int(p.n_expert) + e;
+                data_map[map_off + e] = v;
+                s_slot[e] = v;
+                cache_move(v, class_of(il * int(p.n_expert) + e));
+                data_dst[n_ids + s_pos[k]] = e;
+                data_lru[log_off + 3 + 2 * (sh_nuniq - sh_nmiss + i) + 0] = e;
+                data_lru[log_off + 3 + 2 * (sh_nuniq - sh_nmiss + i) + 1] = v;
+            }
+        }
+    }
+    barrier();
+
+    for (int i = int(tid); i < n_ids; i += int(BLOCK_SIZE)) {
+        const int e = s_ids[i];
+        const int s = s_slot[e];
+        const bool copied = data_dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
+        data_dst[i] = s;
+        data_dst[2 * n_ids + i] = copied ? -1 : s;
+        data_dst[3 * n_ids + i] = copied ? s : -1;
+    }
+
+    if (tid == 0) {
+        data_lru[log_off + 0] = sh_nuniq - sh_nmiss;
+        data_lru[log_off + 1] = sh_nmiss;
+        data_lru[log_off + 2] = int(p.n_tokens);
+    }
+}
