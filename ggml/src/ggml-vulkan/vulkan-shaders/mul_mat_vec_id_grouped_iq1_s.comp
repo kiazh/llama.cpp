@@ -1,0 +1,208 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Grouped expert vec-id: one workgroup per expert, weight dequant shared
+// across all tokens routed to that expert. NUM_COLS is the max token count.
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+shared uint sh_tok[NUM_COLS];
+shared uint sh_slot[NUM_COLS];
+shared uint sh_boff[NUM_COLS];
+shared uint sh_nm;
+
+void calc_superblock_grp(const uint a_offset, const uint ib32, const uint i,
+                         const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y_idx_base = i * QUANT_K + 32 * ib32;
+    const uint nm = sh_nm;
+
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint ibi = a_offset + (first_row + n) * num_blocks_per_row + i;
+            const float d = float(data_a[ibi].d);
+            const uint qh = data_a[ibi].qh[ib32];
+
+            const float dl = d * float(2 * bitfieldExtract(qh, 12, 3) + 1);
+            const uint qs = data_a[ibi].qs[4 * ib32 + l];
+            const uint idxhi = bitfieldExtract(qh, 3 * int(l), 3);
+            const uint16_t grid = uint16_t(iq1s_grid[qs | (idxhi << 8)]);
+
+            const float delta_val = ((qh & 0x8000) != 0) ? -IQ1S_DELTA : IQ1S_DELTA;
+            const vec4 delta_v = vec4(delta_val);
+            const vec4 w0 = vec4(
+                float(bitfieldExtract(grid, 0, 2)),
+                float(bitfieldExtract(grid, 2, 2)),
+                float(bitfieldExtract(grid, 4, 2)),
+                float(bitfieldExtract(grid, 6, 2))
+            ) + delta_v;
+            const vec4 w1 = vec4(
+                float(bitfieldExtract(grid, 8, 2)),
+                float(bitfieldExtract(grid, 10, 2)),
+                float(bitfieldExtract(grid, 12, 2)),
+                float(bitfieldExtract(grid, 14, 2))
+            ) + delta_v;
+
+            for (uint m = 0; m < nm; ++m) {
+                const uint base_b_idx = (sh_boff[m] + y_idx_base) / 4;
+                const vec4 b_val_0 = vec4(data_b_v4[base_b_idx + 2 * l]);
+                const vec4 b_val_1 = vec4(data_b_v4[base_b_idx + 2 * l + 1]);
+
+                vec4 sum_v = fma(b_val_0, w0, vec4(0.0));
+                sum_v      = fma(b_val_1, w1, sum_v);
+                FLOAT_TYPE sum = dot(sum_v, vec4(1.0));
+
+                temp[m][n] = fma(dl, sum, temp[m][n]);
+            }
+        }
+    }
+}
+
+void reduce_grouped(const uint32_t first_row, const uint32_t num_rows, const uint32_t tid) {
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            temp[j][n] = subgroupAdd(temp[j][n]);
+        }
+    }
+    if (tid == 0) {
+        for (uint m = 0; m < sh_nm; ++m) {
+            const uint d_off = sh_slot[m] * p.stride_d + sh_tok[m] * p.batch_stride_d;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                APPLY_WEIGHT_SCALE(temp[m][n], first_row + n);
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                    temp[m][n] += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + n]);
+                }
+                data_d[d_off + first_row + n] = D_TYPE(temp[m][n]);
+            }
+        }
+    }
+#else
+#if USE_SUBGROUP_ADD
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            temp[j][n] = subgroupAdd(temp[j][n]);
+        }
+    }
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                tmpsh[j][n][gl_SubgroupID] = temp[j][n];
+            }
+        }
+    }
+    barrier();
+    if (tid == 0) {
+        for (uint m = 0; m < sh_nm; ++m) {
+            const uint d_off = sh_slot[m] * p.stride_d + sh_tok[m] * p.batch_stride_d;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                temp[m][n] = FLOAT_TYPE(0);
+                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                    temp[m][n] += tmpsh[m][n][s];
+                }
+                APPLY_WEIGHT_SCALE(temp[m][n], first_row + n);
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                    temp[m][n] += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + n]);
+                }
+                data_d[d_off + first_row + n] = D_TYPE(temp[m][n]);
+            }
+        }
+    }
+#else
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            tmpsh[j][n][tid] = temp[j][n];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    tmpsh[j][n][tid] += tmpsh[j][n][tid + s];
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        for (uint m = 0; m < sh_nm; ++m) {
+            const uint d_off = sh_slot[m] * p.stride_d + sh_tok[m] * p.batch_stride_d;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                APPLY_WEIGHT_SCALE(tmpsh[m][n][0], first_row + n);
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                    tmpsh[m][n][0] += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + n]);
+                }
+                data_d[d_off + first_row + n] = D_TYPE(tmpsh[m][n][0]);
+            }
+        }
+    }
+#endif
+#endif
+}
+
+void compute_outputs_grp(const uint32_t first_row, const uint32_t num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+
+    expert_id   = gl_WorkGroupID.y;
+    expert_skip = false;
+
+    if (tid == 0) {
+        uint nm = 0;
+        for (uint t = 0; t < p.ne11 && nm < NUM_COLS; ++t) {
+            for (uint s = 0; s < p.nei0; ++s) {
+                if (data_ids[s + t * p.nbi1] == int(expert_id)) {
+                    sh_tok[nm]  = t;
+                    sh_slot[nm] = s;
+                    sh_boff[nm] = (s % p.ne11) * p.stride_b + t * p.batch_stride_b;
+                    nm++;
+                    break;
+                }
+            }
+        }
+        sh_nm = nm;
+    }
+    barrier();
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    if (sh_nm == 0) {
+        return;
+    }
+
+    const uint a_offset = expert_id * (p.batch_stride_a / QUANT_K);
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    const uint blocks_per_wg = gl_WorkGroupSize.x / 8;
+    const uint itid = tid % 8;
+    const uint ix = tid / 8;
+
+    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+        calc_superblock_grp(a_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    }
+
+    reduce_grouped(first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs_grp(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs_grp(first_row, min(NUM_ROWS, p.stride_d - first_row));
+    }
+}
