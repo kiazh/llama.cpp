@@ -598,6 +598,7 @@ shared uint32_t iq1s_grid_gpu[IQ1S_GRID_SIZE];
 void init_iq_shmem(uvec3 wgsize)
 {
     // copy the table into shared memory and sync
+#ifndef NEEDS_IQ1S_GRID_GPU
     [[unroll]] for (uint i = 0; i < IQ1S_GRID_PACKED_LEN; i += wgsize.x) {
         uint idx = i + gl_LocalInvocationIndex.x;
         if (IQ1S_GRID_PACKED_LEN % wgsize.x == 0 || idx < IQ1S_GRID_PACKED_LEN) {
@@ -606,6 +607,7 @@ void init_iq_shmem(uvec3 wgsize)
             iq1s_grid[2*idx+1] = g.y;
         }
     }
+#endif
 #if defined(NEEDS_IQ1S_GRID_GPU)
     [[unroll]] for (uint i = 0; i < iq1s_grid_gpu.length(); i += wgsize.x) {
         uint idx = i + gl_LocalInvocationIndex.x;

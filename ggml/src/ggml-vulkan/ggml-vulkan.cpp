@@ -1203,6 +1203,9 @@ static vk::Event ggml_vk_create_event(ggml_backend_vk_context * ctx) {
 
 void ggml_vk_command_pool_cleanup(vk_device& device, vk_command_pool& p) {
     VK_LOG_DEBUG("ggml_vk_command_pool_cleanup()");
+    if (p.retained) {
+        return;
+    }
 
     // Requires command buffers to be done
     device->device.resetCommandPool(p.pool);
@@ -6608,6 +6611,10 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     ctx->almost_ready_fence = ctx->device->device.createFence({});
 
     ctx->compute_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
+    if (getenv("GGML_VK_GRAPH_REPLAY") != nullptr) {
+        ctx->replay_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
+        ctx->replay_cmd_pool.retained = true;
+    }
     if (ctx->device->async_use_transfer_queue) {
         vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
         vk::SemaphoreCreateInfo ci{};
@@ -6918,7 +6925,8 @@ static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk
 static vk_submission ggml_vk_begin_submission(vk_device& device, vk_command_pool& p, bool one_time = true) {
     vk_submission s;
     s.buffer = ggml_vk_get_or_create_cmd_buffer(device, p);
-    if (one_time) {
+    s.buffer->retained_pool = p.retained;
+    if (one_time && !p.retained) {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
     } else {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlags{} });
@@ -6979,7 +6987,15 @@ vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
     if (!ctx->compute_ctx.expired()) {
         result = ctx->compute_ctx.lock();
     } else {
-        result = ggml_vk_create_context(ctx, ctx->compute_cmd_pool);
+        if (ctx->replay_recording && getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+            static long dbg_ctx = 0;
+            if (dbg_ctx < 8) {
+                fprintf(stderr, "[REPLAY-CTX] creating context in replay pool\n");
+                fflush(stderr);
+            }
+            dbg_ctx++;
+        }
+        result = ggml_vk_create_context(ctx, ctx->replay_recording ? ctx->replay_cmd_pool : ctx->compute_cmd_pool);
 
         ctx->compute_ctx = result;
         ggml_vk_ctx_begin(ctx->device, result);
@@ -14768,6 +14784,9 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     GGML_ABORT("fatal error");
 #endif
 
+    const uintptr_t prealloc_handles_before[4] = { (uintptr_t) ctx->prealloc_x.get(), (uintptr_t) ctx->prealloc_y.get(),
+                                                   (uintptr_t) ctx->prealloc_split_k.get(), (uintptr_t) ctx->prealloc_add_rms_partials.get() };
+
     if (subctx) {
         // Submit and wait for any pending work before reallocating the buffers
         ggml_vk_ctx_end(subctx);
@@ -14813,6 +14832,16 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
         }
         ctx->prealloc_add_rms_partials = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_add_rms_partials);
+    }
+
+    if (ctx->replay_recording) {
+        const uintptr_t prealloc_handles_after[4] = { (uintptr_t) ctx->prealloc_x.get(), (uintptr_t) ctx->prealloc_y.get(),
+                                                      (uintptr_t) ctx->prealloc_split_k.get(), (uintptr_t) ctx->prealloc_add_rms_partials.get() };
+        for (int hi = 0; hi < 4; ++hi) {
+            if (prealloc_handles_before[hi] != prealloc_handles_after[hi]) {
+                ctx->replay_bad = true;
+            }
+        }
     }
 }
 
@@ -15488,6 +15517,22 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
             memset(mset.dst, mset.val, mset.n);
         }
 
+        if (ctx->replay_recording) {
+            if (!subctx->in_memcpys.empty() || !subctx->memsets.empty()) {
+                ctx->replay_bad = true;
+            }
+            for (const auto & sequence : subctx->seqs) {
+                for (const auto & submission : sequence) {
+                    if (!submission.signal_semaphores.empty() || submission.ready != nullptr) {
+                        ctx->replay_bad = true;
+                    }
+                    if (submission.buffer != nullptr) {
+                        ctx->replay_pending.push_back(submission.buffer);
+                    }
+                }
+            }
+        }
+
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit(subctx, ctx->fence);
         } else if (almost_ready && !ctx->almost_ready_fence_pending) {
@@ -15505,6 +15550,9 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
     }
 
     if (tensor_idx == subctx->exit_tensor_idx) {
+        if (ctx->replay_recording && !subctx->out_memcpys.empty()) {
+            ctx->replay_bad = true;
+        }
         // Do staging buffer copies
         for (auto& cpy : subctx->out_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
@@ -15517,6 +15565,16 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
 
 void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_graph_cleanup()");
+    if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+        static long dbg_clean = 0;
+        if (dbg_clean < 400) {
+            fprintf(stderr, "[REPLAY-CLEAN] call=%ld desc_idx=%u reserved=%u req=%u sets=%zu\n", dbg_clean,
+                    ctx->descriptor_set_idx, ctx->replay_desc_reserved_end,
+                    ctx->pipeline_descriptor_set_requirements, ctx->descriptor_sets.size());
+            fflush(stderr);
+        }
+        dbg_clean++;
+    }
     ctx->prealloc_y_last_pipeline_used = {};
     ctx->prealloc_y_last_tensor_used = nullptr;
     ctx->prealloc_y_last_k_padded = false;
@@ -15546,8 +15604,8 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->tensor_ctxs.clear();
     ctx->gc.contexts.clear();
-    ctx->pipeline_descriptor_set_requirements = 0;
-    ctx->descriptor_set_idx = 0;
+    ctx->pipeline_descriptor_set_requirements = ctx->replay_desc_reserved_end; // replay sets stay reserved
+    ctx->descriptor_set_idx = ctx->replay_desc_reserved_end; // retained replay sets stay reserved
 }
 
 void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
@@ -15598,6 +15656,10 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_set_bindings.clear();
 
     ctx->compute_cmd_pool.destroy(ctx->device->device);
+    if (getenv("GGML_VK_GRAPH_REPLAY") != nullptr) {
+        ctx->replay_cmd_pool.destroy(ctx->device->device);
+        ctx->replay_cache.clear();
+    }
     if (ctx->device->async_use_transfer_queue) {
         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
 
@@ -16129,6 +16191,15 @@ static double vk_sync_long_us   = 0;
 
 void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
+    if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+        static long dbg_sync = 0;
+        if (dbg_sync < 400) {
+            fprintf(stderr, "[REPLAY-SYNC] call=%ld recording=%d pending=%d\n", dbg_sync,
+                    (int) ctx->replay_recording, (int) ctx->submit_pending);
+            fflush(stderr);
+        }
+        dbg_sync++;
+    }
     const auto vk_sync_t0 = vk_sync_timing_on ? ggml_time_us() : 0;
 
     bool do_transfer = !ctx->compute_ctx.expired();
@@ -16146,6 +16217,22 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
 
         ggml_vk_ctx_end(compute_ctx);
+
+        if (ctx->replay_recording) {
+            if (!compute_ctx->in_memcpys.empty() || !compute_ctx->memsets.empty() || !compute_ctx->out_memcpys.empty()) {
+                ctx->replay_bad = true;
+            }
+            for (const auto & sequence : compute_ctx->seqs) {
+                for (const auto & submission : sequence) {
+                    if (!submission.signal_semaphores.empty() || submission.ready != nullptr) {
+                        ctx->replay_bad = true;
+                    }
+                    if (submission.buffer != nullptr) {
+                        ctx->replay_pending.push_back(submission.buffer);
+                    }
+                }
+            }
+        }
 
         for (auto& cpy : compute_ctx->in_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
@@ -16194,7 +16281,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             }
         }
         ctx->submit_pending = false;
-        if (cmd_buf) {
+        if (cmd_buf && !cmd_buf->retained_pool) {
             cmd_buf->in_use = false;
             cmd_buf->buf.reset();
         }
@@ -17699,7 +17786,189 @@ static bool   vk_rec_timing_on = getenv("GGML_VK_RECORD_TIMING") != nullptr;
 static long   vk_rec_big_calls = 0;
 static double vk_rec_fusion_us = 0, vk_rec_build_us = 0;
 
+static void ggml_vk_replay_snapshot(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph,
+                                    ggml_backend_vk_context::vk_replay_entry & e) {
+    e.snap.resize(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        auto & s = e.snap[(size_t) i];
+        s.node     = n;
+        s.data     = n->data;
+        s.buffer   = n->buffer;
+        s.type     = (int32_t) n->type;
+        s.view_offs = n->view_offs;
+        for (int d = 0; d < 4; ++d) {
+            s.ne[d] = n->ne[d];
+            s.nb[d] = n->nb[d];
+        }
+        memcpy(s.op_params, n->op_params, sizeof(s.op_params));
+        const ggml_tensor * ts[11] = { n,      n->src[0], n->src[1], n->src[2], n->src[3], n->src[4],
+                                       n->src[5], n->src[6], n->src[7], n->src[8], n->src[9] };
+        for (int k = 0; k < 11; ++k) {
+            if (ts[k] != nullptr) {
+                s.subs[k] = { ts[k]->buffer, ts[k]->data };
+            }
+        }
+    }
+    e.scratch[0] = (uintptr_t) ctx->prealloc_x.get();
+    e.scratch[1] = (uintptr_t) ctx->prealloc_y.get();
+    e.scratch[2] = (uintptr_t) ctx->prealloc_split_k.get();
+    e.scratch[3] = (uintptr_t) ctx->prealloc_add_rms_partials.get();
+    e.scratch[4] = (uintptr_t) ctx->hc_down_scratch.get();
+    e.destroy_count = ctx->device->buffer_destroy_count.load(std::memory_order_acquire);
+}
+
+static bool ggml_vk_replay_validate(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph,
+                                    const ggml_backend_vk_context::vk_replay_entry & e) {
+    static long dbg_val_calls = 0;
+    const bool dbg_val = getenv("GGML_VK_REPLAY_DEBUG") != nullptr && dbg_val_calls < 3;
+    if (dbg_val) {
+        fprintf(stderr, "[REPLAY-VAL] call=%ld snap=%zu n_nodes=%d\n", dbg_val_calls, e.snap.size(), cgraph->n_nodes);
+        fflush(stderr);
+    }
+    dbg_val_calls++;
+    if ((int) e.snap.size() != cgraph->n_nodes) {
+        return false;
+    }
+    // NOTE: buffer_destroy_count intentionally not gated on - it drifts whenever any buffer is
+    // recreated (prealloc growth during reserve); scratch handles + data ptrs already pin identity
+    const uintptr_t scratch[5] = { (uintptr_t) ctx->prealloc_x.get(), (uintptr_t) ctx->prealloc_y.get(),
+                                   (uintptr_t) ctx->prealloc_split_k.get(), (uintptr_t) ctx->prealloc_add_rms_partials.get(),
+                                   (uintptr_t) ctx->hc_down_scratch.get() };
+    for (int si = 0; si < 5; ++si) {
+        if (e.scratch[si] != scratch[si]) {
+            if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+                static long dbg_sc = 0;
+                if (dbg_sc < 3) {
+                    fprintf(stderr, "[REPLAY-VFAIL] scratch[%d] snap=%llx now=%llx\n", si,
+                            (unsigned long long) e.scratch[si], (unsigned long long) scratch[si]);
+                    fflush(stderr);
+                    dbg_sc++;
+                }
+            }
+            return false;
+        }
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (dbg_val && i % 1000 == 0) {
+            fprintf(stderr, "[REPLAY-VAL] node %d/%d\n", i, cgraph->n_nodes);
+            fflush(stderr);
+        }
+        const ggml_tensor * n = cgraph->nodes[i];
+        const auto & s = e.snap[(size_t) i];
+        if (s.node != n || s.data != n->data || s.buffer != n->buffer || s.type != (int32_t) n->type ||
+            s.view_offs != n->view_offs || memcmp(s.op_params, n->op_params, sizeof(s.op_params)) != 0) {
+            if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+                static long dbg_nd = 0;
+                if (dbg_nd < 3) {
+                    int op_diff = -1;
+                    for (int oi = 0; oi < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++oi) {
+                        if (s.op_params[oi] != n->op_params[oi]) { op_diff = oi; break; }
+                    }
+                    const unsigned char * sp = (const unsigned char *) s.op_params;
+                    const unsigned char * np = (const unsigned char *) n->op_params;
+                    int byte_diff = -1;
+                    for (int bi = 0; bi < (int) sizeof(s.op_params); ++bi) {
+                        if (sp[bi] != np[bi]) { byte_diff = bi; break; }
+                    }
+                    fprintf(stderr, "[REPLAY-VFAIL] node=%d %s node_eq=%d data_eq=%d buf_eq=%d type=%d/%d voff=%zu/%zu op_diff=%d byte_diff=%d\n",
+                            i, n->name, (int) (s.node == n), (int) (s.data == n->data), (int) (s.buffer == n->buffer),
+                            (int) s.type, (int) n->type, s.view_offs, n->view_offs, op_diff, byte_diff);
+                    if (dbg_nd == 0) {
+                        for (int oi2 = 0; oi2 < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++oi2) {
+                            if (s.op_params[oi2] != n->op_params[oi2]) {
+                                fprintf(stderr, "[REPLAY-VFAIL]  oi=%d snap=%08x now=%08x\n", oi2,
+                                        (uint32_t) s.op_params[oi2], (uint32_t) n->op_params[oi2]);
+                            }
+                        }
+                    }
+                    fflush(stderr);
+                    dbg_nd++;
+                }
+            }
+            return false;
+        }
+        for (int d = 0; d < 4; ++d) {
+            if (s.ne[d] != n->ne[d] || s.nb[d] != n->nb[d]) {
+                if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+                    static long dbg_sh = 0;
+                    if (dbg_sh < 3) {
+                        fprintf(stderr, "[REPLAY-VFAIL] node=%d %s dim=%d snap_ne=%llu now_ne=%llu snap_nb=%llu now_nb=%llu\n",
+                                i, n->name, d, (unsigned long long) s.ne[d], (unsigned long long) n->ne[d],
+                                (unsigned long long) s.nb[d], (unsigned long long) n->nb[d]);
+                        fflush(stderr);
+                        dbg_sh++;
+                    }
+                }
+                return false;
+            }
+        }
+        const ggml_tensor * ts[11] = { n,      n->src[0], n->src[1], n->src[2], n->src[3], n->src[4],
+                                       n->src[5], n->src[6], n->src[7], n->src[8], n->src[9] };
+        for (int k = 0; k < 11; ++k) {
+            const auto & ss = s.subs[k];
+            if (ts[k] != nullptr) {
+                if (ss.buf != (const void *) ts[k]->buffer || ss.data != (const void *) ts[k]->data) {
+                    if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+                        static long dbg_sb = 0;
+                        if (dbg_sb < 3) {
+                            fprintf(stderr, "[REPLAY-VFAIL] node=%d %s sub=%d buf_eq=%d data_eq=%d src=%s\n",
+                                    i, n->name, k, (int) (ss.buf == (const void *) ts[k]->buffer),
+                                    (int) (ss.data == (const void *) ts[k]->data), ts[k]->name);
+                            fflush(stderr);
+                            dbg_sb++;
+                        }
+                    }
+                    return false;
+                }
+            } else if (ss.buf != nullptr || ss.data != nullptr) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void ggml_vk_replay_submit(ggml_backend_vk_context * ctx, const ggml_backend_vk_context::vk_replay_entry & e) {
+    ggml_vk_submit_transfer_ctx(ctx);
+
+    std::vector<vk::CommandBuffer> bufs;
+    bufs.reserve(e.buffers.size());
+    for (const auto * b : e.buffers) {
+        bufs.push_back(b->buf);
+    }
+
+    vk::SubmitInfo si{};
+    si.setCommandBuffers(bufs);
+
+    vk::TimelineSemaphoreSubmitInfo tl{};
+    uint64_t tl_wait_val = 0;
+    if (ctx->device->async_use_transfer_queue &&
+        ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+        tl.sType                   = vk::StructureType::eTimelineSemaphoreSubmitInfo;
+        tl.waitSemaphoreValueCount = 1;
+        tl_wait_val                = ctx->transfer_semaphore.value;
+        tl.pWaitSemaphoreValues    = &tl_wait_val;
+        si.setPNext(&tl);
+        si.setWaitSemaphores(ctx->transfer_semaphore.s);
+        si.setWaitDstStageMask(ctx->device->compute_queue->stage_flags);
+        ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+    }
+
+    ctx->device->compute_queue->handle->submit({ si }, {});
+    ctx->submit_pending    = true;
+    ctx->last_total_flops  = e.total_flops;
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+        static long dbg_top = 0;
+        if (dbg_top < 400) {
+            fprintf(stderr, "[REPLAY-TOP] call=%ld n_nodes=%d\n", dbg_top, cgraph->n_nodes);
+            fflush(stderr);
+        }
+        dbg_top++;
+    }
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
@@ -17718,6 +17987,61 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->prealloc_size_add_rms_partials_offset = 0;
     ctx->do_add_rms_partials = false;
     ctx->do_add_rms_partials_offset_calculation = false;
+
+#ifndef GGML_VULKAN_CHECK_RESULTS
+    // command-buffer replay (env GGML_VK_GRAPH_REPLAY=1): identical repeated graphs skip recording entirely
+    static const bool replay_on = getenv("GGML_VK_GRAPH_REPLAY") != nullptr;
+    if (replay_on && getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+        static long dbg_entry = 0;
+        if (dbg_entry < 400) {
+            fprintf(stderr, "[REPLAY-ENTRY] call=%ld n_nodes=%d expired=%d recording=%d\n", dbg_entry, cgraph->n_nodes,
+                    (int) ctx->compute_ctx.expired(), (int) ctx->replay_recording);
+            fflush(stderr);
+        }
+        dbg_entry++;
+    }
+    uint64_t replay_key = 0;
+    if (replay_on && !vk_perf_logger_enabled && !ctx->device->serialize_submissions &&
+        ctx->compute_ctx.expired() && cgraph->n_nodes >= 200) {
+        replay_key = ggml_vk_graph_key(cgraph);
+        if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+            static long dbg_lookup = 0;
+            if (dbg_lookup < 400) {
+                fprintf(stderr, "[REPLAY-LOOKUP] call=%ld key=%llu cached=%zu\n", dbg_lookup,
+                        (unsigned long long) replay_key, ctx->replay_cache.count(replay_key));
+                fflush(stderr);
+            }
+            dbg_lookup++;
+        }
+        auto rit = ctx->replay_cache.find(replay_key);
+        if (rit != ctx->replay_cache.end()) {
+            for (auto & e : rit->second) {
+                const bool vok = ggml_vk_replay_validate(ctx, cgraph, e);
+                if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+                    fprintf(stderr, "[REPLAY] key=%llu validate=%d buffers=%zu\n",
+                            (unsigned long long) replay_key, (int) vok, e.buffers.size());
+                    fflush(stderr);
+                }
+                if (vok) {
+                    ggml_vk_replay_submit(ctx, e);
+                    if (!ctx->device->support_async) {
+                        ggml_vk_synchronize(ctx);
+                    }
+                    return GGML_STATUS_SUCCESS;
+                }
+            }
+        }
+        size_t replay_total = 0;
+        for (const auto & kv : ctx->replay_cache) {
+            replay_total += kv.second.size();
+        }
+        if (replay_total < 8 && ctx->replay_desc_reserved_end < 60000) {
+            ctx->replay_recording = true;
+            ctx->replay_bad       = false;
+            ctx->replay_pending.clear();
+        }
+    }
+#endif
 
     // the passes below look at the whole graph (~1 ms for 5k nodes): when llama.cpp runs the same graph again
     // (every decode step), keep what they found. The context holds the current graph's results and the cache the
@@ -17766,6 +18090,48 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto & fvec = ctx->fusion_decision_cache[fkey];
             fvec.assign(cgraph->n_nodes, ggml_backend_vk_context::vk_fusion_decision{});
             fusion_decisions_cur = &fvec;
+        }
+    }
+
+    // stage-0 replay probe (env GGML_VK_REPLAY_PROBE=1): measure graph-key repeat rate and snapshot stability
+    static const bool replay_probe_on = getenv("GGML_VK_REPLAY_PROBE") != nullptr;
+    if (replay_probe_on && cgraph->n_nodes > 200) {
+        static long probe_calls = 0, probe_repeats = 0, probe_stable = 0, probe_expired = 0, probe_keys = 0;
+        const uint64_t pkey = ggml_vk_graph_key(cgraph);
+        const uintptr_t scratch[5] = { (uintptr_t) ctx->prealloc_x.get(), (uintptr_t) ctx->prealloc_y.get(),
+                                       (uintptr_t) ctx->prealloc_split_k.get(), (uintptr_t) ctx->prealloc_add_rms_partials.get(),
+                                       (uintptr_t) ctx->hc_down_scratch.get() };
+        auto pit = ctx->replay_probe_snaps.find(pkey);
+        if (pit == ctx->replay_probe_snaps.end()) {
+            auto & snap = ctx->replay_probe_snaps[pkey];
+            snap.data_ptrs.reserve(cgraph->n_nodes);
+            for (int ni = 0; ni < cgraph->n_nodes; ++ni) {
+                snap.data_ptrs.push_back((uintptr_t) cgraph->nodes[ni]->data);
+            }
+            for (int si = 0; si < 5; ++si) {
+                snap.scratch[si] = scratch[si];
+            }
+            probe_keys++;
+        } else {
+            probe_repeats++;
+            bool stable = (int) pit->second.data_ptrs.size() == cgraph->n_nodes;
+            for (int si = 0; stable && si < 5; ++si) {
+                stable &= pit->second.scratch[si] == scratch[si];
+            }
+            for (int ni = 0; stable && ni < cgraph->n_nodes; ++ni) {
+                stable &= pit->second.data_ptrs[ni] == (uintptr_t) cgraph->nodes[ni]->data;
+            }
+            if (stable) {
+                probe_stable++;
+            }
+        }
+        if (ctx->compute_ctx.expired()) {
+            probe_expired++;
+        }
+        if (++probe_calls % 64 == 0) {
+            fprintf(stderr, "[REPLAY-PROBE] calls=%ld keys=%ld repeats=%ld stable=%ld expired=%ld\n",
+                    probe_calls, probe_keys, probe_repeats, probe_stable, probe_expired);
+            fflush(stderr);
         }
     }
 
@@ -18304,6 +18670,33 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->num_additional_fused_ops = 0;
         ctx->fused_ops_write_mask = 0;
     }
+
+#ifndef GGML_VULKAN_CHECK_RESULTS
+    if (ctx->replay_recording) {
+        ctx->replay_recording = false;
+        if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+            fprintf(stderr, "[REPLAY-STORE] bad=%d pending=%zu expired=%d\n", (int) ctx->replay_bad,
+                    ctx->replay_pending.size(), (int) ctx->compute_ctx.expired());
+            fflush(stderr);
+        }
+        if (!ctx->replay_bad && ctx->compute_ctx.expired() && !ctx->replay_pending.empty()) {
+            auto & e = ctx->replay_cache[replay_key].emplace_back();
+            e.buffers     = ctx->replay_pending;
+            e.total_flops = total_flops;
+            if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+                fprintf(stderr, "[REPLAY-SNAP] building snapshot n_nodes=%d\n", cgraph->n_nodes);
+                fflush(stderr);
+            }
+            ggml_vk_replay_snapshot(ctx, cgraph, e);
+            if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
+                fprintf(stderr, "[REPLAY-STORED] key=%llu buffers=%zu\n", (unsigned long long) replay_key, e.buffers.size());
+                fflush(stderr);
+            }
+            ctx->replay_desc_reserved_end = std::max(ctx->replay_desc_reserved_end, ctx->descriptor_set_idx);
+        }
+        ctx->replay_pending.clear();
+    }
+#endif
 
     if (vk_rec_timing_on && cgraph->n_nodes > 200 && ++vk_rec_big_calls % 128 == 0) {
         const double n = (double) vk_rec_big_calls;
@@ -19855,7 +20248,7 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         // Finished using current command buffer so we flag for reuse
         if (vkev->cmd_buffer) {
             // Only flag for reuse if it hasn't been reused already
-            if (vkev->cmd_buffer_use_counter == vkev->cmd_buffer->use_counter) {
+            if (vkev->cmd_buffer_use_counter == vkev->cmd_buffer->use_counter && !vkev->cmd_buffer->retained_pool) {
                 vkev->cmd_buffer->in_use = false;
                 vkev->cmd_buffer->buf.reset();
             }

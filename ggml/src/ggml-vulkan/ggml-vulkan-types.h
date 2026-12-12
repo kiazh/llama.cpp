@@ -336,6 +336,7 @@ struct vk_command_buffer {
     vk::CommandBuffer buf;
     uint64_t use_counter = 0;
     bool in_use = false;
+    bool retained_pool = false; // from a retained (replay) pool: never reset for reuse
 };
 
 struct vk_queue;
@@ -344,6 +345,7 @@ struct vk_command_pool {
     void init(vk_device& device, vk_queue *q_);
     void destroy(vk::Device& device);
 
+    bool retained = false; // replay pool: never reset by graph cleanup
     vk::CommandPool pool;
     // Using deque so the pointers to command buffers
     // remain valid even if we add more
@@ -1428,6 +1430,38 @@ struct ggml_backend_vk_context {
         int rms_mode = 0;
     };
     std::unordered_map<uint64_t, std::vector<vk_fusion_decision>> fusion_decision_cache;
+    // stage-0 replay probe snapshots (env GGML_VK_REPLAY_PROBE): first-seen node data ptrs + scratch handles per graph key
+    struct vk_replay_probe_snap {
+        std::vector<uintptr_t> data_ptrs;
+        uintptr_t scratch[5] = { 0, 0, 0, 0, 0 };
+    };
+    std::unordered_map<uint64_t, vk_replay_probe_snap> replay_probe_snaps;
+    // command-buffer replay cache (env GGML_VK_GRAPH_REPLAY): record once into replay_cmd_pool, replay on identical graphs
+    vk_command_pool replay_cmd_pool;
+    uint32_t replay_desc_reserved_end = 0;
+    bool replay_recording = false;
+    bool replay_bad = false;
+    std::vector<vk_command_buffer*> replay_pending;
+    struct vk_replay_node_snap {
+        const ggml_tensor * node = nullptr;
+        const void * data = nullptr;
+        const void * buffer = nullptr;
+        int32_t type = 0;
+        uint64_t ne[4] = { 0, 0, 0, 0 };
+        uint64_t nb[4] = { 0, 0, 0, 0 };
+        size_t view_offs = 0;
+        int32_t op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)] = { 0 }; // 16 slots / 64 B, matches ggml_tensor
+        struct sub { const void * buf = nullptr; const void * data = nullptr; };
+        sub subs[11]; // node itself + src[0..9]: raw (buffer, data) identity - subbuffer derivation is a pure function of these
+    };
+    struct vk_replay_entry {
+        std::vector<vk_command_buffer*> buffers;
+        std::vector<vk_replay_node_snap> snap;
+        uintptr_t scratch[5] = { 0, 0, 0, 0, 0 };
+        uint64_t total_flops = 0;
+        uint64_t destroy_count = 0;
+    };
+    std::unordered_map<uint64_t, std::vector<vk_replay_entry>> replay_cache;
     vk_buffer hc_down_scratch;  // hc_down_norm.comp: row-group counters (kept at 0 between dispatches), then partials
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
