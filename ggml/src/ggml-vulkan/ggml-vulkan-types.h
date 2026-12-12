@@ -907,7 +907,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_glu_f32[DMMV_WG_SIZE_COUNT]; // Q4_K gate+up+swiglu fused vec-id
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_glu_f32[DMMV_WG_SIZE_COUNT]; // IQ1_S gate+up+swiglu fused vec-id (F32)
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_glu_q8_1_f32[DMMV_WG_SIZE_COUNT]; // IQ1_S gate+up+swiglu fused vec-id (MMVQ)
     vk_pipeline pipeline_internal_cache_assign;
     vk_pipeline pipeline_internal_cache_book;
     vk_pipeline pipeline_internal_cache_fill;
@@ -1417,6 +1418,16 @@ struct ggml_backend_vk_context {
         std::unordered_map<const ggml_tensor *, vk_gdn_prologue> prologue;
     };
     std::unordered_map<uint64_t, vk_gdn_graph_info> gdn_graph_cache; // by ggml_vk_graph_key, other recent graphs
+    // per-node fusion decisions for ggml_backend_vk_graph_compute, keyed by ggml_vk_graph_key (env GGML_VK_FUSION_CACHE)
+    struct vk_fusion_decision {
+        uint32_t num_additional = 0;
+        const char * fusion_string = nullptr;
+        int write_mask = 0;
+        int topk_mode = 0;
+        bool topk_scale = false, topk_qsa = false, hc_post = false, hc_up = false, hc_down = false, glu = false;
+        int rms_mode = 0;
+    };
+    std::unordered_map<uint64_t, std::vector<vk_fusion_decision>> fusion_decision_cache;
     vk_buffer hc_down_scratch;  // hc_down_norm.comp: row-group counters (kept at 0 between dispatches), then partials
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};

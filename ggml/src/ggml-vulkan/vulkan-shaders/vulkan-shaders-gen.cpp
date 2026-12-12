@@ -865,6 +865,12 @@ void process_shaders() {
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
+            if (tname == "iq1_s") {
+                string_to_spv("mul_mat_vec_id_iq1_s_glu_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"GLU_FUSION", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
+                string_to_spv("mul_mat_vec_id_iq1_s_glu_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"GLU_FUSION", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv("mul_mat_vec_id_iq1_s_glu_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"GLU_FUSION", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            }
         }
 #endif
 
@@ -1450,6 +1456,12 @@ void write_output_files() {
     if (basename(input_filepath) == "mul_mat_vec.comp") {
         src << "const void * arr_dmmv_id_iq1_s_glu_f32_data[3] = {mul_mat_vec_id_iq1_s_glu_f32_f32_data, mul_mat_vec_id_iq1_s_glu_f32_f32_subgroup_data, mul_mat_vec_id_iq1_s_glu_f32_f32_subgroup_no_shmem_data};\n";
         src << "const uint64_t arr_dmmv_id_iq1_s_glu_f32_len[3] = {mul_mat_vec_id_iq1_s_glu_f32_f32_len, mul_mat_vec_id_iq1_s_glu_f32_f32_subgroup_len, mul_mat_vec_id_iq1_s_glu_f32_f32_subgroup_no_shmem_len};\n";
+    }
+    hdr << "extern const void * arr_dmmv_id_iq1_s_glu_q8_1_data[3];\n";
+    hdr << "extern const uint64_t arr_dmmv_id_iq1_s_glu_q8_1_len[3];\n";
+    if (basename(input_filepath) == "mul_mat_vec.comp") {
+        src << "const void * arr_dmmv_id_iq1_s_glu_q8_1_data[3] = {mul_mat_vec_id_iq1_s_glu_q8_1_f32_data, mul_mat_vec_id_iq1_s_glu_q8_1_f32_subgroup_data, mul_mat_vec_id_iq1_s_glu_q8_1_f32_subgroup_no_shmem_data};\n";
+        src << "const uint64_t arr_dmmv_id_iq1_s_glu_q8_1_len[3] = {mul_mat_vec_id_iq1_s_glu_q8_1_f32_len, mul_mat_vec_id_iq1_s_glu_q8_1_f32_subgroup_len, mul_mat_vec_id_iq1_s_glu_q8_1_f32_subgroup_no_shmem_len};\n";
     }
 
     if (input_filepath == "") {

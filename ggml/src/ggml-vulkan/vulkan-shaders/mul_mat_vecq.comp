@@ -39,15 +39,21 @@ vec2 cache_b_ds;
 
 #include "mul_mat_vecq_funcs.glsl"
 
-void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
+void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE temp2[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
 #if MMVQ_USE_HOIST
     // Load and unpack the weight block once per row, then reuse it for all columns.
     a_tile a_tiles[NUM_ROWS];
+#ifdef GLU_FUSION
+    a_tile a_tiles2[NUM_ROWS];
+#endif
     uint ibi = first_row*p.ncols;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
         ibi += p.ncols;
         a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);
+#ifdef GLU_FUSION
+        a_tiles2[n] = load_a_tile2(a_block_idx, b_qs_idx);
+#endif
     }
 #endif
 
@@ -88,6 +94,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #if MMVQ_USE_HOIST
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             temp[j][n] += dot_a_tile(a_tiles[n]);
+#ifdef GLU_FUSION
+            temp2[j][n] += dot_a_tile(a_tiles2[n]);
+#endif
         }
 #else
         uint ibi = first_row*p.ncols;
@@ -108,10 +117,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     b_offset /= QUANT_K_Q8_1;
 
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    FLOAT_TYPE temp2[NUM_COLS][NUM_ROWS];
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             temp[j][n] = FLOAT_TYPE(0.0f);
+            temp2[j][n] = FLOAT_TYPE(0.0f);
         }
     }
 
@@ -126,7 +137,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     while (num_iters >= 4) {
         // Manually partially unroll the loop
         [[unroll]] for (uint k = 0; k < 4; ++k) {
-            iter(temp, first_row, num_rows, col, b_qs_idx);
+            iter(temp, temp2, first_row, num_rows, col, b_qs_idx);
             col += col_stride;
         }
 
@@ -135,18 +146,22 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     if (num_iters >= 2) {
         // Manually partially unroll the loop
-        iter(temp, first_row, num_rows, col, b_qs_idx);
+        iter(temp, temp2, first_row, num_rows, col, b_qs_idx);
         col += col_stride;
-        iter(temp, first_row, num_rows, col, b_qs_idx);
+        iter(temp, temp2, first_row, num_rows, col, b_qs_idx);
         col += col_stride;
         num_iters -= 2;
     }
 
     if (num_iters > 0) {
-        iter(temp, first_row, num_rows, col, b_qs_idx);
+        iter(temp, temp2, first_row, num_rows, col, b_qs_idx);
     }
 
+#ifdef GLU_FUSION
+    reduce_result_glu(temp, temp2, d_offset, first_row, num_rows, tid);
+#else
     reduce_result(temp, d_offset, first_row, num_rows, tid);
+#endif
 }
 
 void main() {
