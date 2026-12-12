@@ -3716,6 +3716,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q2_K], "mul_mat_vec_id_q2_k_f32",       arr_dmmv_id_q2_k_f32_f32_len[reduc16],    arr_dmmv_id_q2_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q3_K], "mul_mat_vec_id_q3_k_f32",       arr_dmmv_id_q3_k_f32_f32_len[reduc16],    arr_dmmv_id_q3_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q4_K], "mul_mat_vec_id_q4_k_f32",       arr_dmmv_id_q4_k_f32_f32_len[reduc16],    arr_dmmv_id_q4_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_glu_f32[w], "mul_mat_vec_id_iq1_s_glu_f32", arr_dmmv_id_iq1_s_glu_f32_len[reduc16], arr_dmmv_id_iq1_s_glu_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings + 3, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q5_K], "mul_mat_vec_id_q5_k_f32",       arr_dmmv_id_q5_k_f32_f32_len[reduc16],    arr_dmmv_id_q5_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q6_K], "mul_mat_vec_id_q6_k_f32",       arr_dmmv_id_q6_k_f32_f32_len[reduc16],    arr_dmmv_id_q6_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_TQ1_0], "mul_mat_vec_id_tq1_0_f32",     arr_dmmv_id_tq1_0_f32_f32_len[reduc16],   arr_dmmv_id_tq1_0_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -6851,6 +6852,16 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
     return ctx->device->pipeline_dequant_mul_mat_vec_id_f32[dmmv_wg][a_type];
 }
 
+static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id_glu(ggml_backend_vk_context * ctx, uint32_t m, uint32_t k) {
+    uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+        if (m <= 8192 && k >= 1024) {
+            dmmv_wg = DMMV_WG_SIZE_LARGE;
+        }
+    }
+    return ctx->device->pipeline_dequant_mul_mat_vec_id_glu_f32[dmmv_wg];
+}
+
 vk_subbuffer ggml_vk_tensor_subbuffer(
     const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign) {
 
@@ -9225,6 +9236,14 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
     ggml_tensor * ids = dst->src[2];
+    if (ctx->fused_mul_mat_id_glu) {
+        static long glu_disp = 0;
+        if (glu_disp < 5) {
+            fprintf(stderr, "[GLU-DISP] node=%d src0=%s type=%d\n", node_idx, src0->name, (int) src0->type);
+            fflush(stderr);
+            glu_disp++;
+        }
+    }
     VK_LOG_DEBUG("ggml_vk_mul_mat_vec_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << ids << ", name=" << ids->name << ", type=" << ids->type << ", ne0=" << ids->ne[0] << ", ne1=" << ids->ne[1] << ", ne2=" << ids->ne[2] << ", ne3=" << ids->ne[3] << ", nb0=" << ids->nb[0] << ", nb1=" << ids->nb[1] << ", nb2=" << ids->nb[2] << ", nb3=" << ids->nb[3];
@@ -9259,6 +9278,10 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
     bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
 
+    if (ctx->fused_mul_mat_id_glu) {
+        quantize_y = false; // the fused dual-A pipeline is F32-only for now
+    }
+
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
     if (x_non_contig) {
@@ -9271,7 +9294,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 
     // Check for mmq first
-    vk_pipeline dmmv = quantize_y ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, GGML_TYPE_Q8_1, ne20, ne00) : nullptr;
+    vk_pipeline dmmv = ctx->fused_mul_mat_id_glu ? ggml_vk_get_dequantize_mul_mat_vec_id_glu(ctx, ne20, ne00)
+                       : quantize_y ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, GGML_TYPE_Q8_1, ne20, ne00) : nullptr;
     vk_pipeline to_q8_1 = nullptr;
 
     if (dmmv == nullptr) {
@@ -9408,7 +9432,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     uint32_t fusion_flags = 0;
 
-    if (ctx->num_additional_fused_ops > 0) {
+    if (ctx->num_additional_fused_ops > 0 && !ctx->fused_mul_mat_id_glu) {
         const ggml_tensor * bias = cgraph->nodes[node_idx + 1]->src[1];
 
         d_F0 = ggml_vk_tensor_subbuffer(ctx, bias);
@@ -9422,7 +9446,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 
     vk_subbuffer d_F1 = d_D;
-    if (ctx->num_additional_fused_ops > 1) {
+    if (ctx->num_additional_fused_ops > 1 && !ctx->fused_mul_mat_id_glu) {
         const ggml_tensor * scale = cgraph->nodes[node_idx + 2]->src[1];
 
         d_F1 = ggml_vk_tensor_subbuffer(ctx, scale);
@@ -9441,6 +9465,13 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         }
     }
 
+    vk_subbuffer d_X2 = d_X;
+    if (ctx->fused_mul_mat_id_glu) {
+        // node_idx is the gate matmul, node_idx+1 the up matmul (verified from graph dumps);
+        // A (temp) already holds the gate weights via d_X - bind up weights as A2 (temp2)
+        d_X2 = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + 1]->src[0]);
+    }
+
     // Loop over the batch dimension
     for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
         const vk_mat_vec_id_push_constants pc = {
@@ -9449,16 +9480,32 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
             fusion_flags,
             (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
         };
-        ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
-            {
-                d_X,
-                d_Y,
-                d_D,
-                d_F0,
-                d_F1,
-                d_ids,
-            },
-            pc, { groups_x, (uint32_t)nei0, groups_z });
+        if (ctx->fused_mul_mat_id_glu) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+                {
+                    d_X,
+                    d_Y,
+                    d_D,
+                    d_F0,
+                    d_F1,
+                    d_ids,
+                    d_X2,
+                    d_X2,
+                    d_X2,
+                },
+                pc, { groups_x, (uint32_t)nei0, groups_z });
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+                {
+                    d_X,
+                    d_Y,
+                    d_D,
+                    d_F0,
+                    d_F1,
+                    d_ids,
+                },
+                pc, { groups_x, (uint32_t)nei0, groups_z });
+        }
     }
 
     if (x_non_contig) {
@@ -16585,6 +16632,110 @@ static const std::initializer_list<ggml_op> & ggml_vk_topk_moe_norm_pattern(
     }
 }
 
+// fused gate+up+swiglu vec-id: [MUL_MAT_ID(up), MUL_MAT_ID(gate), GLU(SWIGLU, split)] -> one dual-A dispatch
+static bool ggml_vk_can_fuse_mul_mat_id_glu(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    // opt-in only: measured neutral vs the MMVQ path on RDNA2 (dispatch savings offset by F32 dequant)
+    static const bool disabled = getenv("GGML_VK_DISABLE_MUL_MAT_ID_GLU") != nullptr ||
+                                 getenv("GGML_VK_MUL_MAT_ID_GLU") == nullptr;
+    static const bool glu_debug = getenv("GGML_VK_GLU_DEBUG") != nullptr;
+    int reason = -1;
+
+    if (disabled || cgraph->nodes[node_idx]->op != GGML_OP_MUL_MAT_ID || !ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+        reason = 0;
+        goto fail;
+    }
+
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { node_idx + 2 })) {
+        reason = 1;
+        goto fail;
+    }
+    if (!ggml_check_edges(cgraph, node_idx, { { 2, 0, 0 }, { 2, 1, 1 } })) {
+        reason = 2;
+        goto fail;
+    }
+
+    {
+        const ggml_tensor * up_node   = cgraph->nodes[node_idx + 0];
+        const ggml_tensor * gate_node = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * glu       = cgraph->nodes[node_idx + 2];
+
+        if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] == nullptr || glu->op_params[1] != 0) {
+            reason = 3;
+            goto fail;
+        }
+        // swiglu.comp ignores alpha/limit (plain a/(1+exp(-a))*b); defaults are 0/0 - accept as-is
+        (void) glu;
+
+        const ggml_tensor * w_gate = gate_node->src[0];
+        const ggml_tensor * w_up   = up_node->src[0];
+
+        if (w_gate == nullptr || w_up == nullptr ||
+            w_gate->type != GGML_TYPE_IQ1_S || w_up->type != GGML_TYPE_IQ1_S) {
+            reason = 5;
+            goto fail;
+        }
+        if (!ggml_are_same_shape(w_gate, w_up)) {
+            reason = 6;
+            goto fail;
+        }
+        if (gate_node->src[1] != up_node->src[1] || gate_node->src[2] != up_node->src[2]) {
+            reason = 7;
+            goto fail;
+        }
+        if (gate_node->src[3] != nullptr || gate_node->src[4] != nullptr ||
+            up_node->src[3] != nullptr || up_node->src[4] != nullptr) {
+            reason = 8;
+            goto fail;
+        }
+        if (!ggml_vk_dim01_contiguous(w_gate) || !ggml_vk_dim01_contiguous(w_up)) {
+            reason = 9;
+            goto fail;
+        }
+        if (gate_node->src[1]->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+            reason = 10;
+            goto fail;
+        }
+        if (!ggml_are_same_shape(gate_node, up_node)) {
+            reason = 11;
+            goto fail;
+        }
+        if (ggml_nbytes(w_gate) > ctx->device->properties.limits.maxStorageBufferRange ||
+            ggml_nbytes(w_up) > ctx->device->properties.limits.maxStorageBufferRange) {
+            reason = 12;
+            goto fail;
+        }
+    }
+
+    {
+        static long glu_matches = 0;
+        if (glu_debug && ++glu_matches % 512 == 0) {
+            fprintf(stderr, "[GLU-FUSION] matches=%ld\n", glu_matches);
+            fflush(stderr);
+        }
+    }
+
+    return true;
+
+fail:
+    if (glu_debug && reason > 0) {
+        static long glu_rej[16] = { 0 };
+        if (glu_rej[reason] < 3) {
+            glu_rej[reason]++;
+            const ggml_tensor * n0 = cgraph->nodes[node_idx];
+            fprintf(stderr, "[GLU-REJ] reason=%d i=%d ops=[%d %d %d] %s | %s | %s | %s %s\n", reason, node_idx,
+                    (int) n0->op,
+                    node_idx + 1 < cgraph->n_nodes ? (int) cgraph->nodes[node_idx + 1]->op : -1,
+                    node_idx + 2 < cgraph->n_nodes ? (int) cgraph->nodes[node_idx + 2]->op : -1,
+                    n0->name, n0->src[0] ? n0->src[0]->name : "(null)",
+                    n0->src[3] ? n0->src[3]->name : "(no src3)",
+                    n0->src[4] ? n0->src[4]->name : "(no src4)",
+                    n0->src[1] ? n0->src[1]->name : "(no src1)");
+            fflush(stderr);
+        }
+    }
+    return false;
+}
+
 bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                       int node_idx, topk_moe_mode mode) {
 
@@ -17751,6 +17902,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_post_gate = false;
         ctx->fused_hc_up_pre = false;
         ctx->fused_hc_down_norm = false;
+        ctx->fused_mul_mat_id_glu = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         const auto vk_rec_t0 = vk_rec_timing_on ? ggml_time_us() : 0;
@@ -17771,6 +17923,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "MUL_MAT_ADD";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (ggml_vk_can_fuse_mul_mat_id_glu(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_mul_mat_id_glu = true;
+                fusion_string = "MUL_MAT_ID_GLU";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
+                op_srcs_fused_elementwise[2] = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ID_ADD_ID_MUL";
@@ -18011,6 +18170,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_hc_up_pre = false;
                 ctx->fused_hc_down_norm = false;
+                ctx->fused_mul_mat_id_glu = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }

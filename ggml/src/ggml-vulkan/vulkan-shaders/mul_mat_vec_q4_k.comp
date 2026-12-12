@@ -7,6 +7,9 @@
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+#ifdef GLU_FUSION
+FLOAT_TYPE temp2[NUM_COLS][NUM_ROWS];
+#endif
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y1_idx = i * QUANT_K + y_offset;
@@ -64,6 +67,53 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const FLOAT_TYPE q4_14 = qs64_hi4.z;
         const FLOAT_TYPE q4_15 = qs64_hi4.w;
 
+#ifdef GLU_FUSION
+        const FLOAT_TYPEV2 dmb = FLOAT_TYPEV2(data_a2[ib0 + i].dm);
+
+        const uint32_t scale0_u32_b = data_a2_packed16[ib0 + i].scales[v_im    ];
+        const uint32_t scale4_u32_b = data_a2_packed16[ib0 + i].scales[v_im + 2];
+        const uint32_t scale8_u32_b = data_a2_packed16[ib0 + i].scales[v_im + 4];
+
+        const uint32_t scale_0_4_l_b = (scale4_u32_b << 16) | scale0_u32_b;
+        const uint32_t scale_0_4_h_b = (scale_0_4_l_b & 0xC0C0C0C0) >> 2;
+        const vec4 scale_0_4_l_f_b = vec4(unpack8(scale_0_4_l_b & 0x3F3F3F3F));
+        const vec4 scale8_f_b = vec4(unpack8((((scale8_u32_b << 12) | scale8_u32_b) & 0x0F0F0F0F) | scale_0_4_h_b));
+
+        const FLOAT_TYPE scb0 = scale_0_4_l_f_b.x;
+        const FLOAT_TYPE scb1 = scale_0_4_l_f_b.y;
+        const FLOAT_TYPE scb2 = scale_0_4_l_f_b.z;
+        const FLOAT_TYPE scb3 = scale_0_4_l_f_b.w;
+        const FLOAT_TYPE scb4 = scale8_f_b.x;
+        const FLOAT_TYPE scb5 = scale8_f_b.y;
+        const FLOAT_TYPE scb6 = scale8_f_b.z;
+        const FLOAT_TYPE scb7 = scale8_f_b.w;
+
+        const uint32_t qs0_u32_b = data_a2_packed32[ib0 + i].qs[q_offset / 4];
+        const uint32_t qs64_u32_b = data_a2_packed32[ib0 + i].qs[q_offset / 4 + 16];
+
+        const vec4 qb0_lo4 = vec4(unpack8(qs0_u32_b & 0x0F0F0F0F));
+        const vec4 qb64_lo4 = vec4(unpack8(qs64_u32_b & 0x0F0F0F0F));
+        const vec4 qb0_hi4 = vec4(unpack8((qs0_u32_b >> 4) & 0x0F0F0F0F));
+        const vec4 qb64_hi4 = vec4(unpack8((qs64_u32_b >> 4) & 0x0F0F0F0F));
+
+        const FLOAT_TYPE qb_0  = qb0_lo4.x;
+        const FLOAT_TYPE qb_1  = qb0_lo4.y;
+        const FLOAT_TYPE qb_2  = qb0_lo4.z;
+        const FLOAT_TYPE qb_3  = qb0_lo4.w;
+        const FLOAT_TYPE qb_4  = qb0_hi4.x;
+        const FLOAT_TYPE qb_5  = qb0_hi4.y;
+        const FLOAT_TYPE qb_6  = qb0_hi4.z;
+        const FLOAT_TYPE qb_7  = qb0_hi4.w;
+        const FLOAT_TYPE qb_8  = qb64_lo4.x;
+        const FLOAT_TYPE qb_9  = qb64_lo4.y;
+        const FLOAT_TYPE qb_10 = qb64_lo4.z;
+        const FLOAT_TYPE qb_11 = qb64_lo4.w;
+        const FLOAT_TYPE qb_12 = qb64_hi4.x;
+        const FLOAT_TYPE qb_13 = qb64_hi4.y;
+        const FLOAT_TYPE qb_14 = qb64_hi4.z;
+        const FLOAT_TYPE qb_15 = qb64_hi4.w;
+#endif
+
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             vec4 by10 =  vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4    ]);
             vec4 by132 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4 + 8]);
@@ -80,6 +130,18 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
                 fma(FLOAT_TYPE(by10.z), sc2, fma(FLOAT_TYPE(by132.z), sc3, fma(FLOAT_TYPE(by20.z), sc6, fma(FLOAT_TYPE(by232.z), sc7,
                 fma(FLOAT_TYPE(by10.w), sc2, fma(FLOAT_TYPE(by132.w), sc3, fma(FLOAT_TYPE(by20.w), sc6,     FLOAT_TYPE(by232.w) * sc7)))))))))))))));
             temp[j][n] = fma(dm.x, fma(sx, sc0, fma(sy, sc1, fma(sz, sc4, sw * sc5))), fma(-dm.y, smin, temp[j][n]));
+#ifdef GLU_FUSION
+            const FLOAT_TYPE sxb = fma(FLOAT_TYPE(by10.x),   qb_0,  fma(FLOAT_TYPE(by10.y),   qb_1,  fma(FLOAT_TYPE(by10.z),   qb_2,  FLOAT_TYPE(by10.w) *  qb_3)));
+            const FLOAT_TYPE syb = fma(FLOAT_TYPE(by132.x),  qb_4,  fma(FLOAT_TYPE(by132.y),  qb_5,  fma(FLOAT_TYPE(by132.z),  qb_6,  FLOAT_TYPE(by132.w) * qb_7)));
+            const FLOAT_TYPE szb = fma(FLOAT_TYPE(by20.x),   qb_8,  fma(FLOAT_TYPE(by20.y),   qb_9,  fma(FLOAT_TYPE(by20.z),   qb_10, FLOAT_TYPE(by20.w) *  qb_11)));
+            const FLOAT_TYPE swb = fma(FLOAT_TYPE(by232.x),  qb_12, fma(FLOAT_TYPE(by232.y),  qb_13, fma(FLOAT_TYPE(by232.z),  qb_14, FLOAT_TYPE(by232.w) * qb_15)));
+            const FLOAT_TYPE sminb =
+                fma(FLOAT_TYPE(by10.x), scb2, fma(FLOAT_TYPE(by132.x), scb3, fma(FLOAT_TYPE(by20.x), scb6, fma(FLOAT_TYPE(by232.x), scb7,
+                fma(FLOAT_TYPE(by10.y), scb2, fma(FLOAT_TYPE(by132.y), scb3, fma(FLOAT_TYPE(by20.y), scb6, fma(FLOAT_TYPE(by232.y), scb7,
+                fma(FLOAT_TYPE(by10.z), scb2, fma(FLOAT_TYPE(by132.z), scb3, fma(FLOAT_TYPE(by20.z), scb6, fma(FLOAT_TYPE(by232.z), scb7,
+                fma(FLOAT_TYPE(by10.w), scb2, fma(FLOAT_TYPE(by132.w), scb3, fma(FLOAT_TYPE(by20.w), scb6,     FLOAT_TYPE(by232.w) * scb7)))))))))))))));
+            temp2[j][n] = fma(dmb.x, fma(sxb, scb0, fma(syb, scb1, fma(szb, scb4, swb * scb5))), fma(-dmb.y, sminb, temp2[j][n]));
+#endif
         }
     }
 }
@@ -110,13 +172,20 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
             temp[j][i] = FLOAT_TYPE(0);
+#ifdef GLU_FUSION
+            temp2[j][i] = FLOAT_TYPE(0);
+#endif
         }
     }
 
     [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
         calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
 
+#ifdef GLU_FUSION
+    reduce_result_glu(temp, temp2, d_offset, first_row, num_rows, tid);
+#else
     reduce_result(temp, d_offset, first_row, num_rows, tid);
+#endif
 }
 
 void main() {

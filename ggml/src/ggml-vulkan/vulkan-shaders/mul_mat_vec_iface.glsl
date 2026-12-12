@@ -41,3 +41,16 @@ layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};
 layout (binding = 5) readonly buffer IDS {int data_ids[];};
 #endif
 
+#ifdef GLU_FUSION
+layout (binding = 6) readonly buffer A2 {A_TYPE data_a2[];};
+#if defined(A_TYPEV4)
+layout (binding = 6) readonly buffer A2V4 {A_TYPEV4 data_a2_v4[];};
+#endif
+#if defined(A_TYPE_PACKED16)
+layout (binding = 7) readonly buffer A2_PACKED16 {A_TYPE_PACKED16 data_a2_packed16[];};
+#endif
+#if defined(A_TYPE_PACKED32)
+layout (binding = 8) readonly buffer A2_PACKED32 {A_TYPE_PACKED32 data_a2_packed32[];};
+#endif
+#endif
+

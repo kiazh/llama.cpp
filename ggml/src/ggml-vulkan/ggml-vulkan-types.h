@@ -907,6 +907,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_glu_f32[DMMV_WG_SIZE_COUNT]; // Q4_K gate+up+swiglu fused vec-id
     vk_pipeline pipeline_internal_cache_assign;
     vk_pipeline pipeline_internal_cache_book;
     vk_pipeline pipeline_internal_cache_fill;
@@ -1474,6 +1475,7 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     bool fused_hc_up_pre {};
     bool fused_hc_down_norm {};
+    bool fused_mul_mat_id_glu {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

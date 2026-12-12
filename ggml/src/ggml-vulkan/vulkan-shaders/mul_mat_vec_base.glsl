@@ -253,3 +253,92 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
 #endif
 }
 #endif
+
+#ifdef GLU_FUSION
+#define SILU_MUL(g, u) (FLOAT_TYPE(g) / (FLOAT_TYPE(1) + exp(-FLOAT_TYPE(g))) * FLOAT_TYPE(u))
+
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+void reduce_result_glu(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE temp2[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            temp[j][n]  = subgroupAdd(temp[j][n]);
+            temp2[j][n] = subgroupAdd(temp2[j][n]);
+        }
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const FLOAT_TYPE r = expert_skip ? FLOAT_TYPE(0) : SILU_MUL(temp[j][n], temp2[j][n]);
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(r);
+            }
+        }
+    }
+}
+#else
+shared FLOAT_TYPE tmpsh2[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
+
+void reduce_result_glu(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], FLOAT_TYPE temp2[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+#if USE_SUBGROUP_ADD
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            temp[j][n]  = subgroupAdd(temp[j][n]);
+            temp2[j][n] = subgroupAdd(temp2[j][n]);
+        }
+    }
+
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                tmpsh[j][n][gl_SubgroupID]  = temp[j][n];
+                tmpsh2[j][n][gl_SubgroupID] = temp2[j][n];
+            }
+        }
+    }
+    barrier();
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                FLOAT_TYPE g = FLOAT_TYPE(0);
+                FLOAT_TYPE u = FLOAT_TYPE(0);
+                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                    g += tmpsh[j][n][s];
+                    u += tmpsh2[j][n][s];
+                }
+                const FLOAT_TYPE r = expert_skip ? FLOAT_TYPE(0) : SILU_MUL(g, u);
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(r);
+            }
+        }
+    }
+#else
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            tmpsh[j][n][tid]  = temp[j][n];
+            tmpsh2[j][n][tid] = temp2[j][n];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE/2; s > 0; s >>= 1) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    tmpsh[j][n][tid]  += tmpsh[j][n][tid + s];
+                    tmpsh2[j][n][tid] += tmpsh2[j][n][tid + s];
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const FLOAT_TYPE r = expert_skip ? FLOAT_TYPE(0) : SILU_MUL(tmpsh[j][n][0], tmpsh2[j][n][0]);
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(r);
+            }
+        }
+    }
+#endif
+}
+#endif
+#undef SILU_MUL
+#endif
