@@ -853,6 +853,7 @@ struct llama_model {
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
+    struct ggml_tensor * output_draft    = nullptr; // optional Q2_K copy of output for MTP draft graphs only
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
@@ -1019,6 +1020,8 @@ struct llama_model {
 
     explicit llama_model(const llama_model_params & params);
     virtual ~llama_model();
+
+    void set_draft_output_q2k();
 
     std::string arch_name() const;
     std::string type_name() const;

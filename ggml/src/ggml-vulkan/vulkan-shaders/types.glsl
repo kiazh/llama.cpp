@@ -589,6 +589,7 @@ layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uint32_t iq_grid[]; 
 // The buffer packs two 16-bit grid entries per uint32, so it needs no 16-bit storage buffer support
 #define IQ1S_GRID_PACKED_LEN (IQ1S_GRID_SIZE / 2)
 
+#if !(defined(DATA_A_IQ1_S) && defined(NEEDS_IQ1S_GRID_GPU))
 shared uint16_t iq1s_grid[IQ1S_GRID_SIZE];
 #if defined(NEEDS_IQ1S_GRID_GPU)
 shared uint32_t iq1s_grid_gpu[IQ1S_GRID_SIZE];
@@ -618,6 +619,7 @@ void init_iq_shmem(uvec3 wgsize)
 #endif
     barrier();
 }
+#endif
 #endif
 
 #if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)

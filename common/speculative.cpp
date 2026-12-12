@@ -3603,6 +3603,10 @@ common_speculative_init_result::common_speculative_init_result(
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
 
+        if (getenv("GGML_SPEC_DRAFT_Q2K") != nullptr) {
+            llama_model_set_draft_output_q2k(model_tgt);
+        }
+
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);

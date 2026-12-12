@@ -1451,13 +1451,14 @@ struct ggml_backend_vk_context {
         uint64_t nb[4] = { 0, 0, 0, 0 };
         size_t view_offs = 0;
         int32_t op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)] = { 0 }; // 16 slots / 64 B, matches ggml_tensor
-        struct sub { const void * buf = nullptr; const void * data = nullptr; };
-        sub subs[11]; // node itself + src[0..9]: raw (buffer, data) identity - subbuffer derivation is a pure function of these
+        struct sub { const void * buf = nullptr; const void * data = nullptr; uint64_t buf_size = 0; };
+        sub subs[11]; // node itself + src[0..9]: (buffer base allocation, data, buffer size) identity
     };
     struct vk_replay_entry {
         std::vector<vk_command_buffer*> buffers;
         std::vector<vk_replay_node_snap> snap;
         uintptr_t scratch[5] = { 0, 0, 0, 0, 0 };
+        uint64_t scratch_sz[5] = { 0, 0, 0, 0, 0 };
         uint64_t total_flops = 0;
         uint64_t destroy_count = 0;
     };

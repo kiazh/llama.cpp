@@ -542,6 +542,12 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 #endif
 
 #if defined(DATA_A_IQ1_S)
+#if defined(NEEDS_IQ1S_GRID_GPU)
+// MMVQ IQ1_S reads the GPU grid directly from SSBO (no shared copy, no init_iq_shmem)
+#define IQ1S_GRID_GPU(idx) iq_grid[IQ1S_GRID_GPU_OFFSET/4 + (idx)]
+#else
+#define IQ1S_GRID_GPU(idx) iq1s_grid_gpu[idx]
+#endif
 void repack8(uint ib, uint iqs, out i32vec4 out0, out i32vec4 out1) {
     const uint ib32 = iqs / 32;
 
@@ -560,10 +566,10 @@ void repack8(uint ib, uint iqs, out i32vec4 out0, out i32vec4 out1) {
     const uint hi2 = bitfieldExtract(qh, 3 * int(2), 3);
     const uint hi3 = bitfieldExtract(qh, 3 * int(3), 3);
 
-    const int32_t grid0 = int32_t(iq1s_grid_gpu[qs0 | (hi0 << 8)]);
-    const int32_t grid1 = int32_t(iq1s_grid_gpu[qs1 | (hi1 << 8)]);
-    const int32_t grid2 = int32_t(iq1s_grid_gpu[qs2 | (hi2 << 8)]);
-    const int32_t grid3 = int32_t(iq1s_grid_gpu[qs3 | (hi3 << 8)]);
+    const int32_t grid0 = int32_t(IQ1S_GRID_GPU(qs0 | (hi0 << 8)));
+    const int32_t grid1 = int32_t(IQ1S_GRID_GPU(qs1 | (hi1 << 8)));
+    const int32_t grid2 = int32_t(IQ1S_GRID_GPU(qs2 | (hi2 << 8)));
+    const int32_t grid3 = int32_t(IQ1S_GRID_GPU(qs3 | (hi3 << 8)));
 
     out0 = i32vec4((grid0 >> 0) & 0x0F0F0F0F,
                    (grid0 >> 4) & 0x0F0F0F0F,
@@ -638,10 +644,10 @@ void repack8_2(uint ib, uint iqs, out i32vec4 out0, out i32vec4 out1) {
     const uint hi2 = bitfieldExtract(qh, 3 * int(2), 3);
     const uint hi3 = bitfieldExtract(qh, 3 * int(3), 3);
 
-    const int32_t grid0 = int32_t(iq1s_grid_gpu[qs0 | (hi0 << 8)]);
-    const int32_t grid1 = int32_t(iq1s_grid_gpu[qs1 | (hi1 << 8)]);
-    const int32_t grid2 = int32_t(iq1s_grid_gpu[qs2 | (hi2 << 8)]);
-    const int32_t grid3 = int32_t(iq1s_grid_gpu[qs3 | (hi3 << 8)]);
+    const int32_t grid0 = int32_t(IQ1S_GRID_GPU(qs0 | (hi0 << 8)));
+    const int32_t grid1 = int32_t(IQ1S_GRID_GPU(qs1 | (hi1 << 8)));
+    const int32_t grid2 = int32_t(IQ1S_GRID_GPU(qs2 | (hi2 << 8)));
+    const int32_t grid3 = int32_t(IQ1S_GRID_GPU(qs3 | (hi3 << 8)));
 
     out0 = i32vec4((grid0 >> 0) & 0x0F0F0F0F,
                    (grid0 >> 4) & 0x0F0F0F0F,

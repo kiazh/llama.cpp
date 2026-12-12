@@ -44,6 +44,9 @@ enum llama_layer_input : uint8_t {
 // Fallback for DFlash2 checkpoints that predate declared capture sources.
 LLAMA_API llama_layer_input llama_model_dflash2_default_layer_input(const llama_model * target);
 
+// Build a Q2_K copy of the output head used by MTP draft graphs only (see llama_model::output_draft)
+LLAMA_API void llama_model_set_draft_output_q2k(struct llama_model * model);
+
 // Enable the chosen source at each target layer requested by the draft.
 LLAMA_API void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft, llama_layer_input source);
 

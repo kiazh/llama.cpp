@@ -3542,6 +3542,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     uint32_t rm_stdq_int = 1;
     uint32_t rm_kq_int = 1;
     auto const &rm_iq_int = [](uint32_t i) { return i == 0 ? 8u : 4u; };
+    // env GGML_VK_IQ_ROWS=4: halve rows for IQ id pipelines (register pressure experiment)
+    const uint32_t rm_iq_id_int = []() {
+        const char * e = getenv("GGML_VK_IQ_ROWS");
+        return (e != nullptr && std::string(e) == "4") ? 4u : 8u;
+    }();
     if (device->vendor_id == VK_VENDOR_ID_AMD) {
         if (device->architecture == AMD_GCN) {
             rm_stdq = 2;
@@ -3762,9 +3767,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q5_K], "mul_mat_vec_id_q5_k_q8_1_f32", arr_dmmv_id_q5_k_q8_1_f32_len[reduc], arr_dmmv_id_q5_k_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_kq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_kq_int)}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q6_K], "mul_mat_vec_id_q6_k_q8_1_f32", arr_dmmv_id_q6_k_q8_1_f32_len[reduc], arr_dmmv_id_q6_k_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_kq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_kq_int)}, 1, true, use_subgroups, subgroup_size_int);
 
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_S], "mul_mat_vec_id_iq1_s_q8_1_f32", arr_dmmv_id_iq1_s_q8_1_f32_len[reduc], arr_dmmv_id_iq1_s_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_glu_q8_1_f32[w], "mul_mat_vec_id_iq1_s_glu_q8_1_f32", arr_dmmv_id_iq1_s_glu_q8_1_len[reduc], arr_dmmv_id_iq1_s_glu_q8_1_data[reduc], "main", mul_mat_vec_id_num_bindings + 3, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_M], "mul_mat_vec_id_iq1_m_q8_1_f32", arr_dmmv_id_iq1_m_q8_1_f32_len[reduc], arr_dmmv_id_iq1_m_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_S], "mul_mat_vec_id_iq1_s_q8_1_f32", arr_dmmv_id_iq1_s_q8_1_f32_len[reduc], arr_dmmv_id_iq1_s_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id_int, 1, 1}, {wg_size_subgroup_int, rm_iq_id_int}, 1, true, use_subgroups, subgroup_size_int);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_glu_q8_1_f32[w], "mul_mat_vec_id_iq1_s_glu_q8_1_f32", arr_dmmv_id_iq1_s_glu_q8_1_len[reduc], arr_dmmv_id_iq1_s_glu_q8_1_data[reduc], "main", mul_mat_vec_id_num_bindings + 3, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id_int, 1, 1}, {wg_size_subgroup_int, rm_iq_id_int}, 1, true, use_subgroups, subgroup_size_int);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_M], "mul_mat_vec_id_iq1_m_q8_1_f32", arr_dmmv_id_iq1_m_q8_1_f32_len[reduc], arr_dmmv_id_iq1_m_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_id_int, 1, 1}, {wg_size_subgroup_int, rm_iq_id_int}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ4_XS], "mul_mat_vec_id_iq4_xs_q8_1_f32", arr_dmmv_id_iq4_xs_q8_1_f32_len[reduc], arr_dmmv_id_iq4_xs_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
         }
 #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
@@ -14790,6 +14795,21 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     if (subctx) {
         // Submit and wait for any pending work before reallocating the buffers
         ggml_vk_ctx_end(subctx);
+        if (ctx->replay_recording) {
+            if (!subctx->in_memcpys.empty() || !subctx->memsets.empty() || !subctx->out_memcpys.empty()) {
+                ctx->replay_bad = true;
+            }
+            for (const auto & sequence : subctx->seqs) {
+                for (const auto & submission : sequence) {
+                    if (!submission.signal_semaphores.empty() || submission.ready != nullptr) {
+                        ctx->replay_bad = true;
+                    }
+                    if (submission.buffer != nullptr) {
+                        ctx->replay_pending.push_back(submission.buffer);
+                    }
+                }
+            }
+        }
         ggml_vk_submit(subctx, {});
         ctx->submit_pending = true;
         ggml_vk_synchronize(ctx);
@@ -17806,7 +17826,8 @@ static void ggml_vk_replay_snapshot(ggml_backend_vk_context * ctx, const ggml_cg
                                        n->src[5], n->src[6], n->src[7], n->src[8], n->src[9] };
         for (int k = 0; k < 11; ++k) {
             if (ts[k] != nullptr) {
-                s.subs[k] = { ts[k]->buffer, ts[k]->data };
+                s.subs[k] = { ts[k]->buffer, ts[k]->data,
+                              ts[k]->buffer != nullptr ? (uint64_t) ggml_backend_buffer_get_size(ts[k]->buffer) : 0 };
             }
         }
     }
@@ -17815,6 +17836,11 @@ static void ggml_vk_replay_snapshot(ggml_backend_vk_context * ctx, const ggml_cg
     e.scratch[2] = (uintptr_t) ctx->prealloc_split_k.get();
     e.scratch[3] = (uintptr_t) ctx->prealloc_add_rms_partials.get();
     e.scratch[4] = (uintptr_t) ctx->hc_down_scratch.get();
+    e.scratch_sz[0] = ctx->prealloc_x ? ctx->prealloc_x->size : 0;
+    e.scratch_sz[1] = ctx->prealloc_y ? ctx->prealloc_y->size : 0;
+    e.scratch_sz[2] = ctx->prealloc_split_k ? ctx->prealloc_split_k->size : 0;
+    e.scratch_sz[3] = ctx->prealloc_add_rms_partials ? ctx->prealloc_add_rms_partials->size : 0;
+    e.scratch_sz[4] = ctx->hc_down_scratch ? ctx->hc_down_scratch->size : 0;
     e.destroy_count = ctx->device->buffer_destroy_count.load(std::memory_order_acquire);
 }
 
@@ -17835,8 +17861,12 @@ static bool ggml_vk_replay_validate(ggml_backend_vk_context * ctx, const ggml_cg
     const uintptr_t scratch[5] = { (uintptr_t) ctx->prealloc_x.get(), (uintptr_t) ctx->prealloc_y.get(),
                                    (uintptr_t) ctx->prealloc_split_k.get(), (uintptr_t) ctx->prealloc_add_rms_partials.get(),
                                    (uintptr_t) ctx->hc_down_scratch.get() };
+    const uint64_t scratch_sz[5] = { ctx->prealloc_x ? ctx->prealloc_x->size : 0, ctx->prealloc_y ? ctx->prealloc_y->size : 0,
+                                     ctx->prealloc_split_k ? ctx->prealloc_split_k->size : 0,
+                                     ctx->prealloc_add_rms_partials ? ctx->prealloc_add_rms_partials->size : 0,
+                                     ctx->hc_down_scratch ? ctx->hc_down_scratch->size : 0 };
     for (int si = 0; si < 5; ++si) {
-        if (e.scratch[si] != scratch[si]) {
+        if (e.scratch[si] != scratch[si] || e.scratch_sz[si] != scratch_sz[si]) {
             if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
                 static long dbg_sc = 0;
                 if (dbg_sc < 3) {
@@ -17908,7 +17938,8 @@ static bool ggml_vk_replay_validate(ggml_backend_vk_context * ctx, const ggml_cg
         for (int k = 0; k < 11; ++k) {
             const auto & ss = s.subs[k];
             if (ts[k] != nullptr) {
-                if (ss.buf != (const void *) ts[k]->buffer || ss.data != (const void *) ts[k]->data) {
+                if (ss.buf != (const void *) ts[k]->buffer || ss.data != (const void *) ts[k]->data ||
+                    ss.buf_size != (ts[k]->buffer != nullptr ? (uint64_t) ggml_backend_buffer_get_size(ts[k]->buffer) : 0)) {
                     if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
                         static long dbg_sb = 0;
                         if (dbg_sb < 3) {
@@ -18001,6 +18032,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         dbg_entry++;
     }
     uint64_t replay_key = 0;
+    ggml_backend_vk_context::vk_replay_entry replay_pending_entry; // snapshot taken pre-mutation (H3: GDN y_views rewrite below)
     if (replay_on && !vk_perf_logger_enabled && !ctx->device->serialize_submissions &&
         ctx->compute_ctx.expired() && cgraph->n_nodes >= 200) {
         replay_key = ggml_vk_graph_key(cgraph);
@@ -18039,6 +18071,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->replay_recording = true;
             ctx->replay_bad       = false;
             ctx->replay_pending.clear();
+            ggml_vk_replay_snapshot(ctx, cgraph, replay_pending_entry);
         }
     }
 #endif
@@ -18681,13 +18714,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
         if (!ctx->replay_bad && ctx->compute_ctx.expired() && !ctx->replay_pending.empty()) {
             auto & e = ctx->replay_cache[replay_key].emplace_back();
-            e.buffers     = ctx->replay_pending;
-            e.total_flops = total_flops;
-            if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
-                fprintf(stderr, "[REPLAY-SNAP] building snapshot n_nodes=%d\n", cgraph->n_nodes);
-                fflush(stderr);
-            }
-            ggml_vk_replay_snapshot(ctx, cgraph, e);
+            e                  = std::move(replay_pending_entry);
+            e.buffers          = ctx->replay_pending;
+            e.total_flops      = total_flops;
             if (getenv("GGML_VK_REPLAY_DEBUG") != nullptr) {
                 fprintf(stderr, "[REPLAY-STORED] key=%llu buffers=%zu\n", (unsigned long long) replay_key, e.buffers.size());
                 fflush(stderr);

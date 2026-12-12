@@ -4356,6 +4356,66 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
     }
 }
 
+// Build a Q2_K copy of the output head for MTP draft graphs (draft-only: target graphs keep using model.output).
+// One-time requantization at speculative-init: dequantize Q4_K rows to F32, requantize Q2_K, upload to the same buft.
+void llama_model::set_draft_output_q2k() {
+    llama_model * model = this;
+    if (model->output == nullptr || model->output_draft != nullptr) {
+        return;
+    }
+
+    const ggml_tensor * src = model->output;
+    GGML_ASSERT(src->ne[2] == 1 && src->ne[3] == 1);
+
+    ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    GGML_ASSERT(ctx != nullptr);
+
+    ggml_tensor * dst = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q2_K, src->ne[0], src->ne[1]);
+    ggml_set_name(dst, "output.weight"); // LoRA lookup by name behaves as for the target head
+
+    auto * buft = ggml_backend_buffer_get_type(src->buffer);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    GGML_ASSERT(buf != nullptr);
+
+    fprintf(stderr, "[DQ2K] alloc done, src type=%d ne=[%lld %lld] dst nb1=%zu\n", (int) src->type,
+            (long long) src->ne[0], (long long) src->ne[1], dst->nb[1]);
+    fflush(stderr);
+    const int64_t chunk_rows = 1024;
+    std::vector<float>   f32buf;
+    std::vector<uint8_t> qbuf;
+    for (int64_t row0 = 0; row0 < src->ne[1]; row0 += chunk_rows) {
+        if (row0 % 32768 == 0 || row0 + chunk_rows >= src->ne[1]) {
+            fprintf(stderr, "[DQ2K] chunk row0=%lld\n", (long long) row0);
+            fflush(stderr);
+        }
+        const int64_t nrow = std::min(chunk_rows, src->ne[1] - row0);
+        f32buf.resize((size_t) nrow * (size_t) src->ne[0]);
+        llama_tensor_rows_to_f32(src, row0, nrow, f32buf.data());
+        if (row0 < 40960) { fprintf(stderr, "[DQ2K] chunk=%lld rows_to_f32 done\n", (long long) row0); fflush(stderr); }
+        qbuf.resize(ggml_row_size(GGML_TYPE_Q2_K, src->ne[0]) * (size_t) nrow);
+        ggml_quantize_chunk(GGML_TYPE_Q2_K, f32buf.data(), qbuf.data(), 0, nrow, src->ne[0], nullptr); // chunk-local buffers: start=0 (fn offsets internally)
+        if (row0 < 40960) { fprintf(stderr, "[DQ2K] chunk=%lld quantize done\n", (long long) row0); fflush(stderr); }
+        ggml_backend_tensor_set(dst, qbuf.data(), (size_t) row0 * (size_t) dst->nb[1], qbuf.size());
+        if (row0 < 40960) { fprintf(stderr, "[DQ2K] chunk=%lld tensor_set done\n", (long long) row0); fflush(stderr); }
+    }
+
+    fprintf(stderr, "[DQ2K] all chunks done\n");
+    fflush(stderr);
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    model->pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+    model->output_draft = dst;
+    fprintf(stderr, "[DQ2K] builder returning\n");
+    fflush(stderr);
+
+    LLAMA_LOG_INFO("%s: draft output head quantized to Q2_K (%zu MiB)\n", __func__, ggml_nbytes(dst) / 1024 / 1024);
+}
+
+void llama_model_set_draft_output_q2k(llama_model * model) {
+    model->set_draft_output_q2k();
+}
+
 uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
     if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
         return 0;
