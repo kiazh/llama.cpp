@@ -6680,6 +6680,48 @@ struct ggml_tensor * ggml_lightning_indexer(
     return result;
 }
 
+struct ggml_tensor * ggml_lightning_indexer_cells(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * cells) {
+
+    GGML_ASSERT(       q->type == GGML_TYPE_F32);
+    GGML_ASSERT( weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(    mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(   cells->type == GGML_TYPE_I32);
+    GGML_ASSERT(      q->ne[0] < k->ne[0]);
+    GGML_ASSERT(   cells->ne[0] == mask->ne[0]);
+    GGML_ASSERT(   cells->ne[1] == 1 && cells->ne[2] == 1 && cells->ne[3] == 1);
+    GGML_ASSERT(      q->ne[1] == weights->ne[0]);
+    GGML_ASSERT(    mask->ne[1] == q->ne[2]);
+    GGML_ASSERT(      q->ne[2] == weights->ne[1]);
+    GGML_ASSERT(weights->ne[2] == 1 && weights->ne[3] == 1);
+    GGML_ASSERT(   mask->ne[2] == 1 && mask->ne[3] == 1);
+    GGML_ASSERT(      q->ne[3] == 1 && k->ne[3] == 1);
+    // cells flatten the storage rows, so the storage must be one contiguous block
+    GGML_ASSERT(ggml_is_contiguous(k));
+
+    const int64_t n_pre = k->ne[0] - q->ne[0];
+    // the pooled sub-row must split the storage row exactly, at a block boundary
+    GGML_ASSERT(ggml_row_size(k->type, n_pre) + ggml_row_size(k->type, q->ne[0]) == ggml_row_size(k->type, k->ne[0]));
+
+    int64_t ne[4] = { mask->ne[0], q->ne[2], 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op   = GGML_OP_LIGHTNING_INDEXER;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = weights;
+    result->src[3] = mask;
+    result->src[4] = cells;
+    ggml_set_op_params_i32(result, 0, (int32_t) ggml_row_size(k->type, n_pre));
+
+    return result;
+}
+
 // ggml_dsv4_hc_comb
 
 struct ggml_tensor * ggml_dsv4_hc_comb(

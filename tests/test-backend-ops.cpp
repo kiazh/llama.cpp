@@ -11618,6 +11618,78 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// lightning indexer scoring the pooled half of storage rows, gathered by cell index
+struct test_lightning_indexer_cells : public test_case {
+    const int64_t hsk;       // indexer K head size
+    const int64_t nh;        // num indexer heads
+    const int64_t n_pool;    // pooled keys scored
+    const int64_t nb;        // batch size
+    const int64_t n_storage; // storage rows the cells index into
+
+    const ggml_type type_K;
+
+    std::string vars() override {
+        return VARS_TO_STR6(hsk, nh, n_pool, nb, n_storage, type_K);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ((2 * hsk + 2) * nh + 1) * n_pool * nb;
+    }
+
+    test_lightning_indexer_cells(int64_t hsk = 128, int64_t nh = 4, int64_t n_pool = 65, int64_t nb = 32,
+            int64_t n_storage = 256, ggml_type type_K = GGML_TYPE_Q4_0)
+        : hsk(hsk), nh(nh), n_pool(n_pool), nb(nb), n_storage(n_storage), type_K(type_K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, 1);
+        ggml_set_param(q);
+        ggml_set_name(q, "q");
+
+        // per-token part first, pooled part second, like the k-pool indexer cache rows
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, 2*hsk, n_storage, 1, 1);
+        ggml_set_param(k);
+        ggml_set_name(k, "k");
+
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, 1);
+        ggml_set_param(w);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_pool, nb, 1, 1);
+        ggml_set_param(m);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_set_param(cells);
+        ggml_set_name(cells, "cells");
+
+        ggml_tensor * out = ggml_lightning_indexer_cells(ctx, q, k, w, m, cells);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "cells") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+                    data[i] = (int32_t) ((73*i + 11) % n_storage);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -16278,6 +16350,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // lightning_indexer over storage rows by cell index
+    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_lightning_indexer_cells(128, 4, 65, 32, 256, type_K));
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -16333,6 +16410,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F8_E4M3));
+    // the same shapes scored in place from storage rows, 250k cells at 4-token pools
+    test_cases.emplace_back(new test_lightning_indexer_cells(128, 4, 1088, 1024, 62720, GGML_TYPE_Q4_0));
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

@@ -2528,6 +2528,20 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // lightning indexer over the pooled part of a storage row, gathered by cell index:
+    //   q:     [n_embd_idx, n_head_idx, n_batch, 1]
+    //   k:     contiguous storage [n_embd_idx + n_pre, kv_size, n_stream], pooled part at row offset n_pre
+    //   cells: [n_pool] I32 flattened storage rows (stream*kv_size + cell) to score, in mask order
+    //   res:   [n_pool, n_batch, 1, 1]
+    // the pooled offset in bytes is stored in op_params[0]
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_cells(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * cells);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

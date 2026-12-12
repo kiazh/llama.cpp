@@ -4458,7 +4458,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
 
     {
@@ -12611,13 +12611,14 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
+    const ggml_tensor * cells = dst->src[4];
 
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    const uint32_t n_kv      = k->ne[2];
+    const uint32_t n_kv      = cells ? (uint32_t) dst->ne[0] : (uint32_t) k->ne[2];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
     const uint32_t n_streams = q->ne[3];
@@ -12632,8 +12633,9 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t q_nb1 = q->nb[1] / sizeof(float);
     const uint32_t q_nb2 = q->nb[2] / sizeof(float);
     const uint32_t q_nb3 = q->nb[3] / sizeof(float);
-    const uint32_t k_nb2 = k->nb[2];
-    const uint32_t k_nb3 = k->nb[3];
+    // with cells, k is the full storage and k_nb2 is its row stride, see lightning_indexer.comp
+    const uint32_t k_nb2 = cells ? (uint32_t) k->nb[1] : (uint32_t) k->nb[2];
+    const uint32_t k_nb3 = cells ? 0u : (uint32_t) k->nb[3];
     const uint32_t w_nb1 = w->nb[1] / sizeof(float);
     const uint32_t w_nb3 = w->nb[3] / sizeof(float);
     const uint32_t m_nb1 = m->nb[1] / sizeof(ggml_fp16_t);
@@ -12648,10 +12650,13 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         w_nb1, w_nb3,
         m_nb1, m_nb3,
         d_nb1, d_nb3,
+        cells ? 1u : 0u,
+        cells ? (uint32_t) ggml_get_op_params_i32(dst, 0) : 0u,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
+        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst),
+         cells ? ggml_vk_tensor_subbuffer(ctx, cells) : ggml_vk_tensor_subbuffer(ctx, q)},
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
@@ -20048,11 +20053,23 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 const ggml_tensor * k = op->src[1];
                 const ggml_tensor * w = op->src[2];
                 const ggml_tensor * m = op->src[3];
+                const ggml_tensor * cells = op->src[4];
 
                 // the q/w/m types and the shape relationships between q, k, w, m and dst
                 // are already asserted in ggml_lightning_indexer()
                 if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !device->fp16) {
                     return false;
+                }
+
+                if (cells != nullptr) {
+                    // the shader flattens the storage rows, so it must be one contiguous block
+                    // and the pooled offset must land on a quant block boundary
+                    if (cells->type != GGML_TYPE_I32 || cells->ne[0] != op->ne[0] ||
+                        cells->ne[1] != 1 || cells->ne[2] != 1 || cells->ne[3] != 1 ||
+                        !ggml_is_contiguous(k) ||
+                        ggml_row_size(k->type, k->ne[0] - q->ne[0]) % fa_block_bytes(k->type) != 0) {
+                        return false;
+                    }
                 }
 
                 // the shader block size is hardcoded to head size 128
@@ -20062,7 +20079,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 
                 // the shader indexes the buffers by element stride, and is dispatched
                 // without allow_misalign
-                for (const ggml_tensor * t : {q, k, w, m, op}) {
+                for (const ggml_tensor * t : {q, k, w, m, op, cells}) {
+                    if (t == nullptr) {
+                        continue;
+                    }
                     if (t->nb[0] != ggml_type_size(t->type) ||
                         (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
                         return false;

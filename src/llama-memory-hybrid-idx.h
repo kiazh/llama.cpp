@@ -139,6 +139,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // the full K storage tensor, pooled keys sit at a row offset inside it
+        ggml_tensor * pooled_storage() const { return storage; }
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -146,6 +148,7 @@ public:
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
 
         ggml_context * ctx;
+        ggml_tensor  * storage;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
     };
