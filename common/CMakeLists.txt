@@ -101,6 +101,17 @@ add_library(${TARGET}
     ngram-map.h
     ngram-mod.cpp
     ngram-mod.h
+    sa_spec/suffix_automaton.hpp
+    sa_spec/util/assert.hpp
+    sa_spec/util/buffer.hpp
+    sa_spec/util/config.hpp
+    sa_spec/util/cuda_callable.hpp
+    sa_spec/util/flat_graph.hpp
+    sa_spec/util/flat_hash_map.hpp
+    sa_spec/util/logger.hpp
+    sa_spec/util/named_type.hpp
+    sa_spec/util/optional.hpp
+    sa_spec/util/types.hpp
     peg-parser.cpp
     peg-parser.h
     preset.cpp

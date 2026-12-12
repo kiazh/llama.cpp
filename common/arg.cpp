@@ -4429,6 +4429,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
+        {"--spec-sa-thresh"}, "N",
+        string_format("minimum suffix match length for sa-spec speculative decoding (default: %d)", params.speculative.sa_spec.thresh),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("sa-spec thresh must be between 1 and 1024 inclusive");
+            }
+            params.speculative.sa_spec.thresh = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+
+    add_opt(common_arg(
         {"--spec-ngram-map-k-size-n"}, "N",
         string_format("ngram size N for ngram-map-k speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_map_k.size_n),
         [](common_params & params, int value) {

@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "../src/llama-ext.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -8,10 +9,12 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "sa_spec/suffix_automaton.hpp"
 #include "sampling.h"
 
 #include <algorithm>
 #include <cassert>
+#include <deque>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -82,7 +85,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"sa-spec",        COMMON_SPECULATIVE_TYPE_SA_SPEC}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -1077,6 +1081,24 @@ protected:
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
 
+        char feature_source[32];
+        const bool declared = llama_model_meta_val_str(model_dft, "dflash.target.feature_source",
+                feature_source, sizeof(feature_source)) >= 0;
+        auto source = LLAMA_LAYER_INPUT_DEFAULT;
+        if (declared) {
+            if (std::strcmp(feature_source, "attn_mix") == 0) {
+                source = LLAMA_LAYER_INPUT_ATTN_MIX;
+            } else if (std::strcmp(feature_source, "mean") != 0) {
+                throw std::runtime_error(std::string("unsupported dflash.target.feature_source: ") + feature_source);
+            }
+        } else if (llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+            source = llama_model_dflash2_default_layer_input(llama_get_model(ctx_tgt));
+        }
+        llama_set_dflash_layer_inputs(ctx_tgt, model_dft, source);
+        const char * fallback_name = source == LLAMA_LAYER_INPUT_ATTN_MIX ? "attn_mix" : "default";
+        LOG_INF("%s: DFlash target layer input = %s (%s)\n", __func__, declared ? feature_source : fallback_name,
+                declared ? "draft GGUF" : "checkpoint fallback");
+
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
@@ -1112,11 +1134,6 @@ protected:
                 }
                 backend_chains[seq_id] = chain;
             }
-        }
-
-        // turn on extraction of the target layers' input embeddings
-        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
@@ -1952,6 +1969,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
 
+    // adaptive draft depth (env GGML_SPEC_ADAPTIVE=1): per-seq EMA of accepted count sizes the next draft
+    bool adaptive = false;
+    std::vector<float> ema_acc; // [n_seq], -1 = cold
+
     // Hidden rows from the most recent target verification batch, grouped by seq.
     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
     std::vector<std::vector<float>> verify_h;
@@ -2041,6 +2062,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
+
+        adaptive = getenv("GGML_SPEC_ADAPTIVE") != nullptr;
+        ema_acc.assign(n_seq, 2.0f); // warm start: cap = round(ema)+1 = 3, the fixed-depth optimum
 
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
@@ -2355,7 +2379,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                int32_t cap_n = params.n_max;
+                if (adaptive && ema_acc[seq_id] >= 0.0f) {
+                    cap_n = std::clamp((int32_t) std::round(ema_acc[seq_id]) + 1, std::max(1, params.n_min), params.n_max);
+                }
+                if (cap_n <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2408,7 +2436,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
@@ -2416,6 +2444,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {
             return;
+        }
+
+        if (adaptive && !is_other) {
+            const float a = (float) n_accepted;
+            ema_acc[seq_id] = ema_acc[seq_id] < 0.0f ? a : 0.5f*ema_acc[seq_id] + 0.5f*a;
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
@@ -2729,6 +2762,104 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     }
 };
 
+// suffix-automaton self-speculation (Baseten sa_spec algorithm, Apache-2.0, vendored in common/sa_spec):
+// drafts the continuation of the longest suffix match over prompt+generated history;
+// falls through to the next impl (usually draft-mtp) when the match is shorter than thresh
+struct common_speculative_impl_sa_spec : public common_speculative_impl {
+    common_params_speculative_sa params;
+
+    struct seq_info {
+        sa_spec::SuffixAutomaton sa;
+        size_t fed = 0; // tokens of (prompt + id_last) already extended into sa
+    };
+
+    std::deque<seq_info> sinfos; // deque: SuffixAutomaton is not movable
+
+    common_speculative_impl_sa_spec(
+            const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SA_SPEC, n_seq, params.sa_spec.n_max)
+        , params(params.sa_spec)
+    {
+        for (uint32_t i = 0; i < n_seq; ++i) {
+            sinfos.emplace_back();
+        }
+
+        SPC_TRC("%s", "adding speculative implementation 'sa-spec'\n");
+        SPC_TRC("- thresh=%d\n", this->params.thresh);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        auto & sinfo = sinfos[seq_id];
+
+        sinfo.sa.clear();
+        sinfo.fed = 0;
+        for (llama_token t : prompt) {
+            sinfo.sa.extend(sa_spec::Token(t));
+        }
+        sinfo.fed = prompt.size();
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            auto & sinfo = sinfos[seq_id];
+            const llama_tokens & prompt = *dp.prompt;
+            const size_t combined = prompt.size() + 1; // prompt + id_last
+
+            const auto tok_at = [&](size_t i) -> llama_token {
+                return i < prompt.size() ? prompt[i] : dp.id_last;
+            };
+
+            if (combined < sinfo.fed) { // history restarted without begin()
+                sinfo.sa.clear();
+                sinfo.fed = 0;
+            }
+            if (combined > 260000 && sinfo.fed < combined - 200000) { // stay under the automaton cap
+                sinfo.sa.clear();
+                sinfo.fed = combined - 200000;
+            }
+            for (size_t i = sinfo.fed; i < combined; ++i) {
+                sinfo.sa.extend(sa_spec::Token(tok_at(i)));
+            }
+            sinfo.fed = combined;
+
+            const auto lr = sinfo.sa.lookup();
+            if (!lr.has_value() || (int32_t) lr->len < params.thresh) {
+                continue;
+            }
+
+            int32_t n_want = params.n_max;
+            if (dp.n_max > 0) {
+                n_want = std::min(n_want, dp.n_max);
+            }
+            const int32_t start  = +lr->pos;
+            const int32_t avail  = (int32_t) (+sinfo.sa.m_tokens.size()) - start;
+            const int32_t n      = std::min(n_want, avail);
+            if (n <= 0) {
+                continue;
+            }
+
+            llama_tokens buf((size_t) n, 0);
+            sinfo.sa.get_draft_tokens(buf.data(), n, lr->pos);
+            *dp.result = buf;
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        // feeding happens from the prompt delta in draft()
+    }
+};
+
 struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     common_params_speculative_ngram_cache params;
 
@@ -2947,6 +3078,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_SA_SPEC:        return "sa-spec";
         default:                                     return "unknown";
     }
 }
@@ -3028,6 +3160,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
         switch (type) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+            case COMMON_SPECULATIVE_TYPE_SA_SPEC:
+                n_max = std::max(n_max, std::max(0, spec->sa_spec.n_max));
+                break;
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
@@ -3338,7 +3473,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3347,6 +3482,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SA_SPEC);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
@@ -3453,6 +3589,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_SA_SPEC: {
+                impls.push_back(
+                        std::make_unique<common_speculative_impl_sa_spec>(
+                            config.params, n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -3472,6 +3614,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_SA_SPEC:
                 return false;
             default:
                 return true;

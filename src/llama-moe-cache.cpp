@@ -38,6 +38,12 @@
 
 namespace {
 
+// expert usage counters shared by all cache groups (env GGML_MOE_CACHE_STATS=file)
+bool                     g_stats_on = false;
+const char *             g_stats_path = nullptr;
+std::vector<uint32_t>    g_stats_use; // [n_layer*n_expert]
+uint64_t                 g_stats_calls = 0;
+
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
 // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
@@ -75,6 +81,15 @@ struct moe_cache_lru {
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
+    bool stats_on = false; // mirrors g_stats_on, set in init()
+    std::vector<std::vector<int32_t>> prev_uniq; // [n_layer] previous plan() uniq experts, for locality stats
+    uint64_t stat_overlap_hit = 0;
+    uint64_t stat_overlap_tot = 0;
+
+    // experts pinned for the whole run by GGML_MOE_CACHE_PIN=file ("il e" per line, from a stats dump)
+    std::vector<char> pinned; // [n_layer*n_expert]
+    bool pin_applied = false;
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert = n_expert;
@@ -99,6 +114,73 @@ struct moe_cache_lru {
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        prev_uniq.assign(n_layer, {});
+        if (const char * p = getenv("GGML_MOE_CACHE_STATS")) {
+            fprintf(stderr, "moe-cache stats init: %s\n", p);
+            stats_on = true;
+            if (!g_stats_on) {
+                g_stats_on   = true;
+                g_stats_path = p;
+                g_stats_use.assign((size_t) n_layer*n_expert, 0);
+            }
+        }
+        if (const char * p = getenv("GGML_MOE_CACHE_PIN")) {
+            pinned.assign((size_t) n_layer*n_expert, 0);
+            FILE * pf = fopen(p, "r");
+            if (pf) {
+                int pil, pe;
+                while (fscanf(pf, "%d %d", &pil, &pe) == 2) {
+                    if (pil >= 0 && pil < n_layer && pe >= 0 && pe < n_expert) {
+                        pinned[(size_t) pil*n_expert + pe] = 1;
+                    }
+                }
+                fclose(pf);
+            }
+        }
+    }
+
+    // pinned experts load through the normal miss path and are never evicted (see candidate())
+    void apply_pins() {
+        pin_applied = true;
+        const int32_t n_layer = (int32_t) slot_map.size();
+        int32_t mine = 0;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            if (!slot_map[il]) {
+                continue;
+            }
+            for (int32_t e = 0; e < n_expert; ++e) {
+                mine += pinned[make_key(il, e)] ? 1 : 0;
+            }
+        }
+        fprintf(stderr, "moe-cache: %d pinned experts in this group\n", mine);
+    }
+
+    void dump_stats() {
+        FILE * f = fopen(g_stats_path, "w");
+        fprintf(stderr, "moe-cache dump_stats path=%s ok=%d\n", g_stats_path ? g_stats_path : "(null)", f != nullptr);
+        if (!f) {
+            return;
+        }
+        const int32_t n_layer = (int32_t) slot_map.size();
+        std::vector<int32_t> order(n_expert);
+        for (int32_t il = 0; il < n_layer; ++il) {
+            for (int32_t e = 0; e < n_expert; ++e) {
+                order[e] = e;
+            }
+            const uint32_t * cnt = &g_stats_use[(size_t) il*n_expert];
+            uint64_t total = 0;
+            for (int32_t e = 0; e < n_expert; ++e) {
+                total += cnt[e];
+            }
+            std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return cnt[a] > cnt[b]; });
+            fprintf(f, "layer %d clock %llu\n", il, (unsigned long long) total);
+            const int32_t top = std::min(n_expert, 64);
+            for (int32_t i = 0; i < top; ++i) {
+                fprintf(f, "%d %d %u\n", il, order[i], cnt[order[i]]);
+            }
+        }
+        fprintf(f, "overlap %llu %llu\n", (unsigned long long) stat_overlap_hit, (unsigned long long) stat_overlap_tot);
+        fclose(f);
     }
 
     // move slot s to the most recently used end of list c
@@ -192,7 +274,8 @@ struct moe_cache_lru {
     // the least recently used slot of list c that this plan() does not select, -1 if none
     int32_t candidate(int c, int32_t il) const {
         for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (!is_selected(il, key_of[s])) {
+            const int32_t key = key_of[s];
+            if (!is_selected(il, key) && (pinned.empty() || key < 0 || !pinned[key])) {
                 return s;
             }
         }
@@ -240,6 +323,23 @@ struct moe_cache_lru {
         cpu.clear();
         n_hit = 0;
 
+        if (!pinned.empty() && !pin_applied) {
+            apply_pins();
+        }
+
+        if (stats_on) {
+            uint32_t * cnt = &g_stats_use[(size_t) il*n_expert];
+            for (size_t i = 0; i < n_ids; ++i) {
+                cnt[ids[i]]++;
+            }
+            if (g_stats_calls == 0) {
+                fprintf(stderr, "moe-cache stats first plan call il=%d n_ids=%zu path=%s\n", il, n_ids, g_stats_path ? g_stats_path : "(null)");
+            }
+            if ((++g_stats_calls & 63) == 0) {
+                dump_stats();
+            }
+        }
+
         if (++seen_gen == 0) {
             std::fill(seen.begin(), seen.end(), 0);
             seen_gen = 1;
@@ -254,6 +354,16 @@ struct moe_cache_lru {
         }
         if (uniq.size() > (size_t) n_slots) {
             return false;
+        }
+
+        if (stats_on) {
+            for (int32_t e : prev_uniq[il]) {
+                if (seen[e] == seen_gen) {
+                    stat_overlap_hit++;
+                }
+            }
+            stat_overlap_tot += uniq.size();
+            prev_uniq[il] = uniq;
         }
 
         int32_t * slots = slot_map[il];
