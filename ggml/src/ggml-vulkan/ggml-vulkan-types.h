@@ -1527,6 +1527,26 @@ struct ggml_backend_vk_context {
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
     vk::QueryPool query_pool;
+
+    // sampled per-op-class GPU timing (env GGML_VK_PERF_SAMPLER=1)
+    vk::QueryPool sampler_pool;
+    uint32_t sampler_qcap = 0;
+    uint32_t sampler_q = 0;
+    int      sampler_open_cls = -1;
+    uint32_t sampler_open_q = 0;
+    vk_command_buffer * sampler_open_buf = nullptr;
+    std::vector<uint32_t> sampler_pair_cls;
+    std::vector<uint32_t> sampler_pair_q0;
+    std::vector<uint32_t> sampler_pair_q1;
+    uint32_t sampler_graphs = 0;
+    uint64_t sampler_span_ticks = 0;
+    uint32_t sampler_graph_q0 = 0;
+    bool     sampler_graph_done = false;
+    bool     sampler_armed = false;
+    uint32_t sampler_prev_q = 0;
+    std::vector<uint32_t> sampler_prev_cls;
+    std::vector<uint32_t> sampler_prev_q0;
+    std::vector<uint32_t> sampler_prev_q1;
     std::vector<const char *> query_fusion_names;
     std::vector<int> query_fusion_node_count;
     std::vector<ggml_tensor *> query_nodes;

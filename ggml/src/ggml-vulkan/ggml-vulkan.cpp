@@ -14870,6 +14870,68 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     }
 }
 
+// sampled per-op-class GPU timing (env GGML_VK_PERF_SAMPLER=1, stride GGML_VK_PERF_SAMPLER_STRIDE, default 8)
+static bool     vk_sampler_on = getenv("GGML_VK_PERF_SAMPLER") != nullptr;
+static uint32_t vk_sampler_stride = []{ const char * e = getenv("GGML_VK_PERF_SAMPLER_STRIDE"); return e ? (uint32_t) atoi(e) : 8u; }();
+static const uint32_t VK_SAMPLER_QCAP = 4096;
+static const uint32_t VK_SAMPLER_NCLS = 16;
+static const char * const vk_sampler_cls_name[VK_SAMPLER_NCLS] = {
+    "MMV_ID", "MMV_ID_GLU", "MMV_DENSE", "MM_DENSE", "FA", "INDEXER", "NORM", "GLU", "CACHE", "COPY", "OTHER", "NONE", "UNARY_EW", "SSM", "TOPK", "MISC"
+};
+static double   vk_sampler_cls_ns[VK_SAMPLER_NCLS] = {};
+static long     vk_sampler_cls_n[VK_SAMPLER_NCLS] = {};
+static long     vk_sampler_cls_exact[VK_SAMPLER_NCLS] = {};
+static long     vk_sampler_pair_n = 0;
+static long     vk_sampler_bad_n = 0;
+
+static int ggml_vk_sampler_class(const ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_MUL_MAT_ID:
+            return node->src[0] && node->src[0]->type == GGML_TYPE_IQ1_S ? 0 : 0;
+        case GGML_OP_MUL_MAT:
+            return (node->ne[1] <= 8) ? 2 : 3;
+        case GGML_OP_FLASH_ATTN_EXT:    return 4;
+        case GGML_OP_LIGHTNING_INDEXER: return 5;
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_NORM:
+        case GGML_OP_GROUP_NORM:
+        case GGML_OP_L2_NORM:           return 6;
+        case GGML_OP_GLU:               return 7;
+        case GGML_OP_CUSTOM:            return 8;
+        case GGML_OP_UNARY:
+        case GGML_OP_MUL:
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_DIV:
+        case GGML_OP_SCALE:
+        case GGML_OP_CLAMP:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_SIN:
+        case GGML_OP_COS:
+        case GGML_OP_LOG:
+        case GGML_OP_ROPE:
+        case GGML_OP_ADD_ID:            return 12;
+        case GGML_OP_SSM_CONV:
+        case GGML_OP_SSM_SCAN:
+        case GGML_OP_GATED_DELTA_NET:   return 13;
+        case GGML_OP_TOP_K:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_SET_ROWS:
+        case GGML_OP_ARGSORT:           return 14;
+        case GGML_OP_CPY:
+        case GGML_OP_DUP:
+        case GGML_OP_CONT:
+        case GGML_OP_VIEW:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:         return 9;
+        default:                        return 10;
+    }
+}
+
+
 bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){
     ggml_tensor * node = cgraph->nodes[node_idx];
     if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || !node->buffer) {
@@ -15059,6 +15121,22 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     // closed explicitly below, and by the destructor on the early returns
     ggml_vk_debug_label dbg(compute_ctx, cgraph, node_idx, ctx->num_additional_fused_ops);
+
+    if (vk_sampler_on && ctx->sampler_armed && ctx->sampler_q < ctx->sampler_qcap &&
+        (((uint32_t) node_idx + ctx->sampler_graphs) % vk_sampler_stride) == 0) {
+        ctx->sampler_open_cls = ggml_vk_sampler_class(node);
+        ctx->sampler_open_q = ctx->sampler_q++;
+        ctx->sampler_open_buf = compute_ctx->s ? compute_ctx->s->buffer : nullptr;
+        static long dbg_opens = 0;
+        if (dbg_opens < 5) {
+            fprintf(stderr, "[SMPL] open node_idx=%d q=%u buf=%p\n", node_idx, ctx->sampler_open_q, (void *) ctx->sampler_open_buf);
+            fflush(stderr);
+            dbg_opens++;
+        }
+        if (ctx->sampler_open_buf) {
+            ctx->sampler_open_buf->buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, ctx->sampler_pool, ctx->sampler_open_q);
+        }
+    }
 
     switch (node->op) {
     case GGML_OP_REPEAT:
@@ -15490,6 +15568,29 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         return false;
     }
 
+    if (vk_sampler_on && ctx->sampler_armed) {
+        const int ec = ggml_vk_sampler_class(node);
+        if (ec >= 0 && ec < (int) VK_SAMPLER_NCLS) { vk_sampler_cls_exact[ec]++; }
+    }
+    if (ctx->sampler_open_buf != nullptr) {
+        vk_command_buffer * close_buf = compute_ctx->s ? compute_ctx->s->buffer : nullptr;
+        if (close_buf == ctx->sampler_open_buf && ctx->sampler_q < ctx->sampler_qcap) {
+            const uint32_t q1 = ctx->sampler_q++;
+            close_buf->buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, ctx->sampler_pool, q1);
+            ctx->sampler_pair_cls.push_back((uint32_t) ctx->sampler_open_cls);
+            ctx->sampler_pair_q0.push_back(ctx->sampler_open_q);
+            ctx->sampler_pair_q1.push_back(q1);
+        }
+        static long dbg_closes = 0;
+        if (dbg_closes < 5) {
+            fprintf(stderr, "[SMPL] close pairs=%d\n", (int) ctx->sampler_pair_cls.size());
+            fflush(stderr);
+            dbg_closes++;
+        }
+        ctx->sampler_open_buf = nullptr;
+        ctx->sampler_open_cls = -1;
+    }
+
     // the submit path below can end the command buffer, so close the region first
     dbg.close();
 
@@ -15500,6 +15601,15 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     // and can be run and compared to its CPU equivalent separately
     last_node = true;
 #endif
+
+    if (vk_sampler_on && last_node && ctx->sampler_armed && ctx->sampler_q > 0 && ctx->sampler_q < ctx->sampler_qcap && compute_ctx->s) {
+        compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, ctx->sampler_pool, ctx->sampler_q++);
+        ctx->sampler_prev_q = ctx->sampler_q;
+        ctx->sampler_prev_cls = ctx->sampler_pair_cls;
+        ctx->sampler_prev_q0 = ctx->sampler_pair_q0;
+        ctx->sampler_prev_q1 = ctx->sampler_pair_q1;
+        ctx->sampler_graph_done = true;
+    }
 
     if (submit || last_node) {
         ggml_vk_ctx_end(compute_ctx);
@@ -16317,6 +16427,60 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
         ctx->compute_ctx.reset();
+    }
+
+    if (false && vk_sampler_on && ctx->sampler_graph_done && ctx->sampler_pool && ctx->sampler_q > 1) {
+        static long dbg_rb = 0;
+        if (dbg_rb < 10) {
+            fprintf(stderr, "[SMPL] readback attempt graphs=%u q=%u pairs=%d\n", ctx->sampler_graphs, ctx->sampler_q, (int) ctx->sampler_pair_cls.size());
+            fflush(stderr);
+            dbg_rb++;
+        }
+        const uint32_t nq = ctx->sampler_q;
+        static std::vector<uint64_t> ts;
+        ts.resize(nq);
+        static std::vector<int> avail;
+        avail.assign(nq, 0);
+        const vk::Result qr = ctx->device->device.getQueryPoolResults(ctx->sampler_pool, 0, nq,
+            nq * sizeof(uint64_t), ts.data(), sizeof(uint64_t), vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+        if (dbg_rb <= 10) {
+            fprintf(stderr, "[SMPL] readback result=%d\n", (int) qr);
+            fflush(stderr);
+        }
+        if (qr == vk::Result::eSuccess) {
+            const double ns_tick = (double) ctx->device->properties.limits.timestampPeriod;
+            const size_t np = ctx->sampler_pair_cls.size();
+            for (size_t i = 0; i < np; ++i) {
+                const int c = (int) ctx->sampler_pair_cls[i];
+                if (c < 0 || c >= (int) VK_SAMPLER_NCLS) { continue; }
+                vk_sampler_cls_ns[c] += (double) (ts[ctx->sampler_pair_q1[i]] - ts[ctx->sampler_pair_q0[i]]) * ns_tick;
+                vk_sampler_cls_n[c]++;
+                vk_sampler_pair_n++;
+            }
+            ctx->sampler_span_ticks += ts[nq - 1] > ts[0] ? (ts[nq - 1] - ts[0]) : 0;
+        }
+        ctx->sampler_graph_done = false;
+        if ((ctx->sampler_graphs % 32) == 0) {
+            const double span_ms = (double) ctx->sampler_span_ticks * (double) ctx->device->properties.limits.timestampPeriod / 1e6;
+            double sum_ms = 0;
+            for (int c = 0; c < (int) VK_SAMPLER_NCLS; ++c) { sum_ms += vk_sampler_cls_ns[c] / 1e6; }
+            fprintf(stderr, "[VK-SAMPLER] graphs=%u pairs=%ld gpu_span=%.1fms sum=%.1fms residual=%+.1f%%\n",
+                    ctx->sampler_graphs, vk_sampler_pair_n, span_ms, sum_ms, span_ms > 0 ? 100.0 * (sum_ms - span_ms) / span_ms : 0.0);
+            for (int c = 0; c < (int) VK_SAMPLER_NCLS; ++c) {
+                if (vk_sampler_cls_n[c] == 0) { continue; }
+                const double ms = vk_sampler_cls_ns[c] / 1e6;
+                fprintf(stderr, "[VK-SAMPLER]   %-10s n=%7ld mean=%7.1fus est=%8.1fms share=%5.1f%%\n",
+                        vk_sampler_cls_name[c], vk_sampler_cls_n[c],
+                        1000.0 * ms / (double) vk_sampler_cls_n[c],
+                        ms * 32.0 / (double) ctx->sampler_graphs,
+                        100.0 * ms / (sum_ms > 0 ? sum_ms : 1.0));
+            }
+            fflush(stderr);
+            for (int c = 0; c < (int) VK_SAMPLER_NCLS; ++c) { vk_sampler_cls_ns[c] = 0; vk_sampler_cls_n[c] = 0; }
+            vk_sampler_pair_n = 0;
+            ctx->sampler_span_ticks = 0;
+            ctx->sampler_graphs = 0;
+        }
     }
 
     if (vk_sync_timing_on && ++vk_sync_calls % 512 == 0) {
@@ -18239,6 +18403,106 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->query_idx = 0;
         compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
         ggml_vk_sync_buffers(ctx, compute_ctx);
+    }
+
+    if (vk_sampler_on && cgraph->n_nodes >= 200) {
+        bool armed = false;
+        if (!ctx->sampler_pool) {
+            vk::QueryPoolCreateInfo qci;
+            qci.queryType = vk::QueryType::eTimestamp;
+            qci.queryCount = VK_SAMPLER_QCAP;
+            ctx->sampler_pool = ctx->device->device.createQueryPool(qci);
+            ctx->sampler_qcap = VK_SAMPLER_QCAP;
+            armed = true;
+        } else if (ctx->sampler_prev_q > 0) {
+            // drain the previous graph; only reset the pool once its queries are readable
+            const uint32_t nq = ctx->sampler_prev_q;
+            static std::vector<uint64_t> ts;
+            ts.resize(2 * (size_t) nq);
+            const vk::Result qr = ctx->device->device.getQueryPoolResults(ctx->sampler_pool, 0, nq,
+                2 * (size_t) nq * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+                vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+            static long dbg_qr = 0;
+            if (dbg_qr < 8) {
+                fprintf(stderr, "[SMPL] drain qr=%d prev_q=%u prev_pairs=%d\n", (int) qr, nq, (int) ctx->sampler_prev_cls.size());
+                fflush(stderr);
+                dbg_qr++;
+            }
+            if (qr == vk::Result::eSuccess) {
+                const double ns_tick = (double) ctx->device->properties.limits.timestampPeriod;
+                uint32_t avail_n = 0;
+                for (size_t i = 0; i < ctx->sampler_prev_cls.size(); ++i) {
+                    const uint32_t q0 = ctx->sampler_prev_q0[i];
+                    const uint32_t q1 = ctx->sampler_prev_q1[i];
+                    if (q0 * 2 + 1 >= ts.size() || q1 * 2 + 1 >= ts.size()) { continue; }
+                    if (ts[q0 * 2 + 1] == 0 || ts[q1 * 2 + 1] == 0) { continue; }
+                    const int c = (int) ctx->sampler_prev_cls[i];
+                    if (c < 0 || c >= (int) VK_SAMPLER_NCLS) { continue; }
+                    const double dur_ns = (double) (ts[q1 * 2] - ts[q0 * 2]) * ns_tick;
+                    if (!(dur_ns >= 0.0) || dur_ns > 5e6) { vk_sampler_bad_n++; continue; }
+                    vk_sampler_cls_ns[c] += dur_ns;
+                    vk_sampler_cls_n[c]++;
+                    vk_sampler_pair_n++;
+                    avail_n++;
+                }
+                ctx->sampler_span_ticks += ts[0] != 0 && ts[(nq - 1) * 2] >= ts[0] ? (ts[(nq - 1) * 2] - ts[0]) : 0;
+                if (dbg_qr <= 8) {
+                    fprintf(stderr, "[SMPL] drain avail=%u span_ticks=%llu\n", avail_n, (unsigned long long) ctx->sampler_span_ticks);
+                    fflush(stderr);
+                }
+                ctx->sampler_prev_q = 0;
+                ctx->sampler_prev_cls.clear();
+                ctx->sampler_prev_q0.clear();
+                ctx->sampler_prev_q1.clear();
+                ctx->sampler_graph_done = false;
+                ctx->device->device.resetQueryPool(ctx->sampler_pool, 0, ctx->sampler_qcap);
+                armed = true;
+                if ((ctx->sampler_graphs % 32) == 0 && ctx->sampler_graphs > 0) {
+                    const double span_ms = (double) ctx->sampler_span_ticks * (double) ctx->device->properties.limits.timestampPeriod / 1e6;
+                    double sum_ms = 0;
+                    for (int c = 0; c < (int) VK_SAMPLER_NCLS; ++c) { sum_ms += vk_sampler_cls_n[c] ? (vk_sampler_cls_ns[c] / 1e6) * ((double) vk_sampler_cls_exact[c] / (double) vk_sampler_cls_n[c]) : 0; }
+                    fprintf(stderr, "[VK-SAMPLER] graphs=%u pairs=%ld gpu_span=%.1fms sum=%.1fms residual=%+.1f%%\n",
+                            ctx->sampler_graphs, vk_sampler_pair_n, span_ms, sum_ms, span_ms > 0 ? 100.0 * (sum_ms - span_ms) / span_ms : 0.0);
+                    for (int c = 0; c < (int) VK_SAMPLER_NCLS; ++c) {
+                        if (vk_sampler_cls_n[c] == 0) { continue; }
+                        const double ms = (vk_sampler_cls_ns[c] / 1e6) * ((double) vk_sampler_cls_exact[c] / (double) vk_sampler_cls_n[c]);
+                        fprintf(stderr, "[VK-SAMPLER]   %-10s samp=%7ld exact=%8ld mean=%7.1fus est=%7.2fms share=%5.1f%%\n",
+                                vk_sampler_cls_name[c], vk_sampler_cls_n[c], vk_sampler_cls_exact[c],
+                                1000.0 * (vk_sampler_cls_ns[c] / 1e6) / (double) vk_sampler_cls_n[c],
+                                ms / 32.0,
+                                100.0 * ms / (sum_ms > 0 ? sum_ms : 1.0));
+                    }
+                    fprintf(stderr, "[VK-SAMPLER]   bad_pairs=%ld\n", vk_sampler_bad_n);
+                    fflush(stderr);
+                    for (int c = 0; c < (int) VK_SAMPLER_NCLS; ++c) { vk_sampler_cls_ns[c] = 0; vk_sampler_cls_n[c] = 0; vk_sampler_cls_exact[c] = 0; }
+                    vk_sampler_pair_n = 0;
+                    vk_sampler_bad_n = 0;
+                    ctx->sampler_span_ticks = 0;
+                }
+            }
+        } else {
+            ctx->device->device.resetQueryPool(ctx->sampler_pool, 0, ctx->sampler_qcap);
+            armed = true;
+        }
+        ctx->sampler_armed = armed;
+        ctx->sampler_q = 0;
+        ctx->sampler_open_cls = -1;
+        ctx->sampler_open_buf = nullptr;
+        ctx->sampler_pair_cls.clear();
+        ctx->sampler_pair_q0.clear();
+        ctx->sampler_pair_q1.clear();
+        if (armed) {
+            ctx->sampler_graph_q0 = ctx->sampler_q++;
+            ctx->sampler_graphs++;
+            if (ctx->sampler_graphs <= 3) {
+                fprintf(stderr, "[SMPL] graph start #%u nodes=%d\n", ctx->sampler_graphs, cgraph->n_nodes);
+                fflush(stderr);
+            }
+            ggml_vk_get_compute_ctx(ctx);
+            if (ctx->compute_ctx.lock() && ctx->compute_ctx.lock()->s) {
+                ctx->compute_ctx.lock()->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, ctx->sampler_pool, ctx->sampler_graph_q0);
+            }
+        }
     }
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
