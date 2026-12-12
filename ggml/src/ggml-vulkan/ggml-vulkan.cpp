@@ -348,7 +348,13 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
     return range;
 }
 
+static bool   vk_fence_timing_on = getenv("GGML_VK_FENCE_TIMING") != nullptr;
+static double vk_fence_long_us = 0, vk_fence_long_polls = 0;
+static long   vk_fence_long_n = 0;
+
 void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+    const auto vk_fence_t0 = vk_fence_timing_on ? ggml_time_us() : 0;
+    long vk_fence_polls = 0;
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
     // during this wait.
     if (ctx->almost_ready_fence_pending) {
@@ -360,6 +366,9 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
     // Spin (w/pause) waiting for the graph to finish executing.
     vk::Result result;
     for (;;) {
+        if (vk_fence_timing_on) {
+            vk_fence_polls++;
+        }
         try {
             result = ctx->device->device.getFenceStatus(ctx->fence);
         } catch (vk::DeviceLostError &) {
@@ -385,6 +394,20 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
             YIELD();
             YIELD();
             YIELD();
+        }
+    }
+    if (vk_fence_timing_on) {
+        const double wait_us = (double) (ggml_time_us() - vk_fence_t0);
+        if (wait_us > 5000.0) {
+            vk_fence_long_us += wait_us;
+            vk_fence_long_polls += (double) vk_fence_polls;
+            if (++vk_fence_long_n % 128 == 0) {
+                fprintf(stderr, "[VK-FENCE] long=%ld wait=%.2fms polls=%.0f us_per_poll=%.2f\n",
+                        vk_fence_long_n, vk_fence_long_us / vk_fence_long_n / 1000.0,
+                        vk_fence_long_polls / vk_fence_long_n,
+                        vk_fence_long_us / vk_fence_long_polls);
+                fflush(stderr);
+            }
         }
     }
     ctx->device->device.resetFences({ ctx->fence });
@@ -5529,6 +5552,13 @@ vk_device ggml_vk_get_device(size_t idx) {
                 (subgroup_size_control_props.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute) &&
                 subgroup_size_control_features.subgroupSizeControl;
 
+        // env GGML_VK_SUBGROUP32=1: prefer wave32 on AMD (RDNA1/2 native wave width) when subgroup size control allows it
+        if (getenv("GGML_VK_SUBGROUP32") != nullptr && device->vendor_id == VK_VENDOR_ID_AMD &&
+                device->subgroup_size_control && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32) {
+            device->subgroup_size = 32;
+            device->subgroup_size_log2 = 5;
+        }
+
         device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
 
 #if defined(VK_KHR_cooperative_matrix)
@@ -6701,7 +6731,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
-    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+    static const bool dmmv_large = getenv("GGML_VK_DMMV_LARGE") != nullptr;
+    if (dmmv_large && m <= 8192 && k >= 1024) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
+    } else if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
         // Prefer larger workgroups when M is small, to spread the work out more
         // and keep more SMs busy.
         // q6_k seems to prefer small workgroup size even for "medium" values of M.
@@ -6790,7 +6823,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
 
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
-    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+    static const bool dmmv_large_id = getenv("GGML_VK_DMMV_LARGE") != nullptr;
+    if (dmmv_large_id && m <= 8192 && k >= 1024) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
+    } else if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
         // Prefer larger workgroups when M is small, to spread the work out more
         // and keep more SMs busy.
         // q6_k seems to prefer small workgroup size even for "medium" values of M.
@@ -16021,8 +16057,16 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     return false;
 }
 
+// synchronize sub-phase timers (env GGML_VK_SYNC_TIMING=1)
+static bool   vk_sync_timing_on = getenv("GGML_VK_SYNC_TIMING") != nullptr;
+static long   vk_sync_calls     = 0;
+static double vk_sync_wait_us   = 0, vk_sync_total_us = 0;
+static long   vk_sync_long_n    = 0;
+static double vk_sync_long_us   = 0;
+
 void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
+    const auto vk_sync_t0 = vk_sync_timing_on ? ggml_time_us() : 0;
 
     bool do_transfer = !ctx->compute_ctx.expired();
 
@@ -16075,7 +16119,16 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             ctx->device->compute_queue->handle->submit({}, ctx->fence);
         }
         if (!ctx->device->serialize_submissions) {
+            const auto vk_wait_t0 = vk_sync_timing_on ? ggml_time_us() : 0;
             ggml_vk_wait_for_fence(ctx);
+            if (vk_sync_timing_on) {
+                const double wait_us = (double) (ggml_time_us() - vk_wait_t0);
+                vk_sync_wait_us += wait_us;
+                if (wait_us > 5000.0) {
+                    vk_sync_long_n++;
+                    vk_sync_long_us += wait_us;
+                }
+            }
         }
         ctx->submit_pending = false;
         if (cmd_buf) {
@@ -16089,6 +16142,17 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
         ctx->compute_ctx.reset();
+    }
+
+    if (vk_sync_timing_on && ++vk_sync_calls % 512 == 0) {
+        vk_sync_total_us += (double) (ggml_time_us() - vk_sync_t0);
+        const double n = (double) vk_sync_calls;
+        fprintf(stderr, "[VK-SYNC-TIMING] calls=%ld wait=%.3fms total=%.3fms per synchronize | long(>5ms): %ld x %.2fms\n",
+                vk_sync_calls, vk_sync_wait_us / n / 1000.0, vk_sync_total_us / n / 1000.0,
+                vk_sync_long_n, vk_sync_long_n ? vk_sync_long_us / vk_sync_long_n / 1000.0 : 0.0);
+        fflush(stderr);
+    } else if (vk_sync_timing_on) {
+        vk_sync_total_us += (double) (ggml_time_us() - vk_sync_t0);
     }
 }
 
@@ -17463,6 +17527,11 @@ static void ggml_vk_find_gdn_state_inplace(ggml_backend_vk_context * ctx, const 
     }
 }
 
+// record-phase timers for big graphs (env GGML_VK_RECORD_TIMING=1)
+static bool   vk_rec_timing_on = getenv("GGML_VK_RECORD_TIMING") != nullptr;
+static long   vk_rec_big_calls = 0;
+static double vk_rec_fusion_us = 0, vk_rec_build_us = 0;
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -17684,6 +17753,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_down_norm = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
+        const auto vk_rec_t0 = vk_rec_timing_on ? ggml_time_us() : 0;
         if (!ctx->device->disable_fusion) {
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
             if (num_adds) {
@@ -17946,6 +18016,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
         }
 
+        if (vk_rec_timing_on && cgraph->n_nodes > 200) {
+            vk_rec_fusion_us += (double) (ggml_time_us() - vk_rec_t0);
+        }
+
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
@@ -17953,7 +18027,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
 
+        const auto vk_rec_t1 = vk_rec_timing_on ? ggml_time_us() : 0;
         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
+        if (vk_rec_timing_on && cgraph->n_nodes > 200) {
+            vk_rec_build_us += (double) (ggml_time_us() - vk_rec_t1);
+        }
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -17996,6 +18074,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         i += ctx->num_additional_fused_ops;
         ctx->num_additional_fused_ops = 0;
         ctx->fused_ops_write_mask = 0;
+    }
+
+    if (vk_rec_timing_on && cgraph->n_nodes > 200 && ++vk_rec_big_calls % 128 == 0) {
+        const double n = (double) vk_rec_big_calls;
+        fprintf(stderr, "[VK-REC-TIMING] big_calls=%ld fusion=%.3fms build=%.3fms per graph\n",
+                vk_rec_big_calls, vk_rec_fusion_us / n / 1000.0, vk_rec_build_us / n / 1000.0);
+        fflush(stderr);
     }
 
     ctx->last_total_flops = total_flops;

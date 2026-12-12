@@ -567,6 +567,12 @@ llama_context::llama_context(
             !model.has_tensor_overrides() &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
+        // env GGML_SCHED_PARALLEL=1: force pipeline parallelism (sched events) even with the moe cache.
+        // the cache's host copy callbacks serialize themselves internally; in-graph lookup graphs never call them.
+        if (getenv("GGML_SCHED_PARALLEL") != nullptr) {
+            pipeline_parallel = true;
+        }
+
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
             for (auto & backend : backends) {
@@ -1822,6 +1828,16 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// host phase timers for process_ubatch (env GGML_CTX_TIMING=1), aggregated over all contexts
+static bool   ctx_timing_on    = getenv("GGML_CTX_TIMING") != nullptr;
+static long   ctx_timing_calls = 0;
+static double tm_set_inputs_us = 0;
+static double tm_gcompute_us   = 0;
+static double tm_gc_big_us     = 0; // target-sized graphs (n_nodes > 200)
+static long   tm_gc_big_n      = 0;
+static double tm_gc_small_us   = 0; // draft-sized graphs
+static long   tm_gc_small_n    = 0;
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -1870,15 +1886,37 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
+        const auto t_start_us = ctx_timing_on ? ggml_time_us() : 0;
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (ctx_timing_on) {
+            tm_set_inputs_us += (double) (ggml_time_us() - t_start_us);
+        }
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const auto t_gc_us   = ctx_timing_on ? ggml_time_us() : 0;
+    const auto status    = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (ctx_timing_on) {
+        const double dt_us = (double) (ggml_time_us() - t_gc_us);
+        tm_gcompute_us += dt_us;
+        if (ggml_graph_n_nodes(res->get_gf()) > 200) {
+            tm_gc_big_us += dt_us;
+            tm_gc_big_n++;
+        } else {
+            tm_gc_small_us += dt_us;
+            tm_gc_small_n++;
+        }
+        if (++ctx_timing_calls % 512 == 0) {
+            const double n = (double) ctx_timing_calls;
+            fprintf(stderr, "[CTX-TIMING] calls=%ld set_inputs=%.3fms gcompute=%.3fms ubatch | big: %ld x %.3fms | small: %ld x %.3fms\n",
+                    ctx_timing_calls, tm_set_inputs_us / n / 1000.0, tm_gcompute_us / n / 1000.0,
+                    tm_gc_big_n, tm_gc_big_n ? tm_gc_big_us / tm_gc_big_n / 1000.0 : 0.0,
+                    tm_gc_small_n, tm_gc_small_n ? tm_gc_small_us / tm_gc_small_n / 1000.0 : 0.0);
+            fflush(stderr);
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

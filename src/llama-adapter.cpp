@@ -357,6 +357,21 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             }
         }
 
+        // env GGML_LORA_DEVICE=1: place the adapter on the device buft of the device whose host buft holds the
+        // base tensor. for host-resident streamed weights (e.g. moe-cache experts) this avoids the scheduler
+        // re-copying the adapter host->device on every graph.
+        static const bool lora_device = getenv("GGML_LORA_DEVICE") != nullptr;
+        if (lora_device) {
+            const size_t n_dev = ggml_backend_dev_count();
+            for (size_t id = 0; id < n_dev; ++id) {
+                auto * dev = ggml_backend_dev_get(id);
+                if (ggml_backend_dev_host_buffer_type(dev) == buft) {
+                    buft = ggml_backend_dev_buffer_type(dev);
+                    break;
+                }
+            }
+        }
+
         LLAMA_LOG_DEBUG("%s: lora for '%s' -> '%s'\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
 
         ggml_context * dev_ctx = ctx_for_buft(buft);

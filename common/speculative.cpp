@@ -1973,6 +1973,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool adaptive = false;
     std::vector<float> ema_acc; // [n_seq], -1 = cold
 
+    // host phase timers (env GGML_SPEC_TIMING=1): accumulate wall time in process()/draft() sub-phases
+    bool spec_timing = false;
+    double tm_process = 0, tm_draft = 0, tm_dft_decode = 0, tm_dft_sample = 0;
+    long tm_steps = 0;
+
+    struct tm_guard {
+        double * acc;
+        bool on;
+        std::chrono::steady_clock::time_point t0;
+        tm_guard(double * a, bool o) : acc(a), on(o), t0(std::chrono::steady_clock::now()) {}
+        ~tm_guard() {
+            if (on) {
+                *acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        }
+    };
+
+    // jacobi block draft (env GGML_SPEC_JACOBI=<iters>, GGML_SPEC_JACOBI_K=<block>): guess a block, refine it with
+    // batched draft passes (each row's embd_state is the previous row's nextn embedding from the last iteration)
+    int jacobi_iters = 0;
+    int jacobi_k     = 0; // 0 = use params.n_max
+    std::vector<llama_tokens> last_block; // [n_seq] previous draft block, shifted by accepted count in accept()
+
     // Hidden rows from the most recent target verification batch, grouped by seq.
     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
     std::vector<std::vector<float>> verify_h;
@@ -2066,6 +2089,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         adaptive = getenv("GGML_SPEC_ADAPTIVE") != nullptr;
         ema_acc.assign(n_seq, 2.0f); // warm start: cap = round(ema)+1 = 3, the fixed-depth optimum
 
+        spec_timing = getenv("GGML_SPEC_TIMING") != nullptr;
+
+        if (const char * je = getenv("GGML_SPEC_JACOBI")) {
+            jacobi_iters = atoi(je);
+        }
+        if (const char * je = getenv("GGML_SPEC_JACOBI_K")) {
+            jacobi_k = atoi(je);
+        }
+        last_block.assign(n_seq, {});
+
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
@@ -2120,6 +2153,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool process(const common_batch & batch_in) override {
+        tm_guard tm_g(spec_timing ? &tm_process : nullptr, spec_timing);
         if (batch_in.size() <= 0) {
             return true;
         }
@@ -2266,8 +2300,137 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // batched block draft for the single-seq greedy growing-KV path: seed token decoded sequentially (exact),
+    // then jacobi_iters batched passes over a guessed block. row j takes embd_state = h of row j-1 from the
+    // previous iteration (h_seed for j=0); sampled outputs shift right into the next guesses. the draft KV
+    // region past pos0 is rolled back before every batched pass. returns false to fall back to sequential draft.
+    bool draft_jacobi(common_speculative_draft_params_vec & dparams) {
+        auto & ctx_dft = params.ctx_dft;
+        auto & dp      = dparams[0];
+
+        if (!dp.drafting || dp.result_q) {
+            return false;
+        }
+
+        const int32_t K = std::clamp(jacobi_k > 0 ? jacobi_k : params.n_max, 2, params.n_max);
+        if (K < 2) {
+            return false;
+        }
+
+        auto * smpl = smpls[0].get();
+        common_sampler_reset(smpl);
+
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+
+        // seed: decode id_last with the pending target hidden, sample the first draft token (exact sequential step)
+        batch.clear();
+        const int32_t idx0 = batch.add(dp.id_last, dp.pos0, 0, true);
+        batch.set_embd_state(idx0, { pending_h[0].data(), 1, (size_t) n_embd });
+
+        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            return false;
+        }
+
+        common_sampler_sample(smpl, ctx_dft, idx0, true);
+        const float * h_seed_ptr = llama_get_embeddings_nextn_ith(ctx_dft, idx0);
+        const auto * cur_p0      = common_sampler_get_candidates(smpl, true);
+        const llama_token t1     = cur_p0->data[0].id;
+        const float p1           = cur_p0->data[0].p;
+        common_sampler_accept(smpl, t1, true);
+
+        std::vector<float> h_seed(h_seed_ptr, h_seed_ptr + n_embd);
+
+        // guesses g[j] = input token at pos0+1+j; g[0] is the exact seed token, the rest come from the
+        // shifted previous block (lookahead init), falling back to the seed token
+        const int32_t n_rows = K - 1;
+        std::vector<llama_token> g((size_t) n_rows, t1);
+        for (int32_t j = 1; j < n_rows; ++j) {
+            if ((size_t) j < last_block[0].size()) {
+                g[(size_t) j] = last_block[0][(size_t) j];
+            }
+        }
+
+        std::vector<std::vector<float>> h_in((size_t) n_rows, std::vector<float>((size_t) n_embd));
+        std::vector<std::vector<float>> h_out((size_t) n_rows, std::vector<float>((size_t) n_embd));
+        h_in[0] = h_seed;
+
+        std::vector<llama_token> out((size_t) n_rows, t1);
+        std::vector<float> out_p((size_t) n_rows, 1.0f);
+
+        auto * mem_dft = llama_get_memory(ctx_dft);
+
+        for (int iter = 0; iter < jacobi_iters; ++iter) {
+            llama_memory_seq_rm(mem_dft, 0, dp.pos0 + 1, -1);
+
+            batch.clear();
+            std::vector<int32_t> rows((size_t) n_rows);
+            for (int32_t j = 0; j < n_rows; ++j) {
+                rows[(size_t) j] = batch.add(g[(size_t) j], dp.pos0 + 1 + j, 0, true);
+                batch.set_embd_state(rows[(size_t) j], { h_in[(size_t) j].data(), 1, (size_t) n_embd });
+            }
+
+            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                dp.result->clear();
+                return true; // empty draft is safe: the target step just advances by one token
+            }
+
+            std::vector<llama_token> out_new((size_t) n_rows, t1);
+            std::vector<float> out_p_new((size_t) n_rows, 1.0f);
+            for (int32_t j = 0; j < n_rows; ++j) {
+                common_sampler_sample(smpl, ctx_dft, rows[(size_t) j], true);
+                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                out_new[(size_t) j]  = cur_p->data[0].id;
+                out_p_new[(size_t) j] = cur_p->data[0].p;
+                common_sampler_accept(smpl, out_new[(size_t) j], true);
+                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, rows[(size_t) j]);
+                std::memcpy(h_out[(size_t) j].data(), h_row, row_bytes);
+            }
+            out   = out_new;
+            out_p = out_p_new;
+
+            // shift outputs right into the next iteration's guesses; position 0 stays anchored on the seed token
+            std::vector<llama_token> ng((size_t) n_rows, t1);
+            for (int32_t j = 1; j < n_rows; ++j) {
+                ng[(size_t) j] = out[(size_t) (j - 1)];
+            }
+            if (ng == g) {
+                break;
+            }
+            g       = ng;
+            h_in[0] = h_seed;
+            for (int32_t j = 1; j < n_rows; ++j) {
+                h_in[(size_t) j] = h_out[(size_t) (j - 1)];
+            }
+        }
+
+        llama_tokens res;
+        if (p1 >= params.p_min) {
+            res.push_back(t1);
+            for (int32_t j = 0; j < n_rows; ++j) {
+                if (out_p[(size_t) j] < params.p_min) {
+                    break;
+                }
+                res.push_back(out[(size_t) j]);
+            }
+        }
+        if ((int32_t) res.size() < params.n_min) {
+            res.clear();
+        }
+
+        i_last[0]    = batch.size() > 0 ? (int32_t) batch.size() - 1 : -1;
+        *dp.result   = res;
+        last_block[0] = res;
+        return true;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        if (jacobi_iters > 0 && !chain_heads && !is_mem_shared && n_seq == 1 && draft_jacobi(dparams)) {
+            return;
+        }
+
+        tm_guard tm_g(spec_timing ? &tm_draft : nullptr, spec_timing);
 
         batch.clear();
 
@@ -2328,7 +2491,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
-            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            int ret;
+            {
+                tm_guard g(spec_timing ? &tm_dft_decode : nullptr, spec_timing);
+                ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -2346,7 +2513,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                llama_token id_sampled;
+                {
+                    tm_guard g(spec_timing ? &tm_dft_sample : nullptr, spec_timing);
+                    id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                }
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
@@ -2434,6 +2605,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 dp.result->clear();
             }
         }
+
+        if (spec_timing && ++tm_steps % 128 == 0) {
+            const double n = (double) tm_steps;
+            fprintf(stderr, "[SPEC-TIMING] steps=%ld process=%.2fms draft=%.2fms dft_decode=%.2fms dft_sample=%.2fms per step\n",
+                    tm_steps, tm_process / n, tm_draft / n, tm_dft_decode / n, tm_dft_sample / n);
+            fflush(stderr);
+        }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
@@ -2449,6 +2627,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (adaptive && !is_other) {
             const float a = (float) n_accepted;
             ema_acc[seq_id] = ema_acc[seq_id] < 0.0f ? a : 0.5f*ema_acc[seq_id] + 0.5f*a;
+        }
+
+        if (jacobi_iters > 0 && !is_other && !last_block[seq_id].empty()) {
+            auto & lb = last_block[seq_id];
+            const size_t drop = std::min<size_t>(n_accepted, lb.size());
+            lb.erase(lb.begin(), lb.begin() + (ptrdiff_t) drop);
+            const size_t want = (size_t) (jacobi_k > 0 ? std::min(jacobi_k, params.n_max) : params.n_max);
+            while (lb.size() < want) {
+                lb.push_back(lb.empty() ? 0 : lb.back());
+            }
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);

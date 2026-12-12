@@ -3544,6 +3544,24 @@ private:
         return false;
     }
 
+    // server-loop phase timers (env GGML_SRV_TIMING=1)
+    static inline bool   srv_timing_on = getenv("GGML_SRV_TIMING") != nullptr;
+    static inline double srv_tm_tgt_process_us = 0, srv_tm_tgt_sync_us = 0, srv_tm_ckpt_us = 0, srv_tm_accept_us = 0;
+    static inline long   srv_tm_steps = 0;
+    static inline int    srv_gap_ms = getenv("GGML_SRV_GAP_MS") ? atoi(getenv("GGML_SRV_GAP_MS")) : 0;
+
+    struct srv_guard {
+        double * acc;
+        bool on;
+        int64_t t0;
+        srv_guard(double * a, bool o) : acc(a), on(o), t0(ggml_time_us()) {}
+        ~srv_guard() {
+            if (on) {
+                *acc += (double) (ggml_time_us() - t0);
+            }
+        }
+    };
+
     void update_slots() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -3923,6 +3941,8 @@ private:
         }
 
         // make checkpoints if needed
+        {
+        srv_guard srv_g_ckpt(srv_timing_on ? &srv_tm_ckpt_us : nullptr, srv_timing_on);
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
@@ -3969,6 +3989,7 @@ private:
                 }
             }
         });
+        }
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
@@ -4672,13 +4693,37 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        if (srv_gap_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(srv_gap_ms));
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            const auto srv_t0 = srv_timing_on ? ggml_time_us() : 0;
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            const auto srv_t1 = srv_timing_on ? ggml_time_us() : 0;
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+            }
+            // diagnostic (env GGML_SRV_DOUBLE=1): re-run the same target batch once; the second fence
+            // wait starts with the GPU warm from the first execution
+            static const bool srv_double = getenv("GGML_SRV_DOUBLE") != nullptr;
+            if (srv_double && ret == 0 && has_output) {
+                llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                llama_synchronize(ctx_tgt);
+            }
+            if (srv_timing_on) {
+                srv_tm_tgt_process_us += (double) (srv_t1 - srv_t0);
+                srv_tm_tgt_sync_us    += (double) (ggml_time_us() - srv_t1);
+                if (++srv_tm_steps % 128 == 0) {
+                    const double n = (double) srv_tm_steps;
+                    fprintf(stderr, "[SRV-TIMING] steps=%ld tgt_process=%.2fms tgt_sync=%.2fms ckpt=%.2fms accept=%.2fms per step\n",
+                            srv_tm_steps, srv_tm_tgt_process_us / n / 1000.0, srv_tm_tgt_sync_us / n / 1000.0,
+                            srv_tm_ckpt_us / n / 1000.0, srv_tm_accept_us / n / 1000.0);
+                    fflush(stderr);
+                }
             }
         });
 
@@ -4906,6 +4951,8 @@ private:
                     slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
                 return;
             }
+
+            srv_guard srv_g_accept(srv_timing_on ? &srv_tm_accept_us : nullptr, srv_timing_on);
 
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
