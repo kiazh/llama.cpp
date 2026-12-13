@@ -45,6 +45,10 @@ layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];}; // indices for 
 layout (binding = 3) readonly buffer C {C_TYPE data_c[];};
 layout (binding = 4) readonly buffer E {float data_e[];};
 
+#elif RMS_NORM_GATE_FUSION
+
+layout (binding = 3) readonly buffer C {C_TYPE data_c[];};
+
 #elif RMS_NORM_SET_ROWS_FUSION
 
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
@@ -162,6 +166,8 @@ void rms_norm(uint num_iters) {
                         if (do_post_multiply) {
                             value *= FLOAT_TYPE(data_e[0]);
                         }
+#elif RMS_NORM_GATE_FUSION
+                        { const FLOAT_TYPE g = FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col])); value *= FLOAT_TYPE(1.0f) / (FLOAT_TYPE(1.0f) + exp(-g)); }
 #endif
                         data_d[d_offset + col] = FLOAT_TO_D(value);
                     }
@@ -176,6 +182,8 @@ void rms_norm(uint num_iters) {
                         if (do_post_multiply) {
                             value *= FLOAT_TYPE(data_e[0]);
                         }
+#elif RMS_NORM_GATE_FUSION
+                        { const FLOAT_TYPE g = FLOAT_TYPE(C_TO_FLOAT(data_c[d_offset + col])); value *= FLOAT_TYPE(1.0f) / (FLOAT_TYPE(1.0f) + exp(-g)); }
 #endif
                         data_d[d_offset + col] = FLOAT_TO_D(value);
                     }

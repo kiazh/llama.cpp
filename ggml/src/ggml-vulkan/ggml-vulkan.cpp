@@ -3986,6 +3986,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][0][pm][i], name + "_bf16_f32" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_f32), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][1][pm][i], name + "_bf16_bf16" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_bf16), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
         }
+        ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_gate[i], "rms_norm_gate_f32" + suffix, RMS_SHADER(rms_norm_gate_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
     }
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_partials_f32, "rms_norm_mul_add_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_mul_partials_f32, "rms_norm_mul_add_mul_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1}, 1, true);
@@ -13476,6 +13477,33 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         return;
     }
 
+    if (ctx->fused_rms_norm_mode == RMS_NORM_GATED) {
+        ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+        const ggml_tensor * gate = cgraph->nodes[node_idx + 2];
+        ggml_tensor * dst = cgraph->nodes[node_idx + 4];
+        GGML_ASSERT(ctx->num_additional_fused_ops == 4 && !ctx->do_add_rms_partials);
+
+        vk_op_binary_push_constants pc = ggml_vk_rms_norm_push_constants(src0, weight, dst, op_params[0], 0);
+        init_pushconst_tensor_offsets(ctx, pc, src0, weight, gate, nullptr, dst);
+
+        vk_pipeline pipeline = ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm_gate, src0->ne[0]);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {
+                ggml_vk_tensor_subbuffer(ctx, src0, true),
+                ggml_vk_tensor_subbuffer(ctx, weight, true),
+                ggml_vk_tensor_subbuffer(ctx, dst, true),
+                ggml_vk_tensor_subbuffer(ctx, gate),
+            }, pc, {
+                (uint32_t)src0->ne[1],
+                std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+            });
+        ggml_vk_rms_norm_finish(ctx, src0);
+        return;
+    }
+
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD || ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL) {
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         ggml_tensor * add = cgraph->nodes[node_idx + 2];
@@ -17520,6 +17548,49 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
     return true;
 }
 
+// [RMS_NORM, MUL(w), VIEW, SIGMOID, MUL]: GDN gated norm (qwen4exp build_norm_gated).
+// The gate is read flat (dst layout), so it must be contiguous with the input shape (n_seqs=1 case).
+static bool ggml_vk_can_fuse_rms_norm_gated(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool disable = getenv("GGML_VK_GDN_GATE_DISABLE") != nullptr;
+    if (disable) {
+        return false;
+    }
+    if (!ggml_vk_can_fuse(ctx, cgraph, node_idx, rms_norm_gated_pattern)) {
+        return false;
+    }
+    const ggml_tensor * rms   = cgraph->nodes[node_idx];
+    const ggml_tensor * mul_w = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * view  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * sig   = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * mul_g = cgraph->nodes[node_idx + 4];
+
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != view) {
+        return false;
+    }
+    const ggml_tensor * weight = mul_w->src[0] == rms ? mul_w->src[1] : mul_w->src[0];
+    if (mul_w->src[0] != rms && mul_w->src[1] != rms) {
+        return false;
+    }
+    const ggml_tensor * gate_src = mul_g->src[0] == mul_w ? mul_g->src[1] : mul_g->src[0];
+    if ((mul_g->src[0] != mul_w && mul_g->src[1] != mul_w) || gate_src != sig) {
+        return false;
+    }
+    const ggml_tensor * input = rms->src[0];
+    if (input == nullptr || gate_src == nullptr ||
+        !ggml_are_same_shape(view, input) || !ggml_are_same_shape(mul_g, input)) {
+        return false;
+    }
+    if (view->type != GGML_TYPE_F32 || input->type != GGML_TYPE_F32 || mul_g->type != GGML_TYPE_F32 ||
+        weight->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(view) || !ggml_is_contiguous(mul_g) || get_misalign_bytes(ctx, view) != 0 ||
+        !ggml_is_contiguous_rows(input) || !ggml_is_contiguous_rows(weight)) {
+        return false;
+    }
+    return true;
+}
+
 static bool ggml_vk_can_fuse_mul_mat_mul_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ggml_vk_can_fuse(ctx, cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL, GGML_OP_ADD })) {
         return false;
@@ -18901,6 +18972,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = true;
                 fusion_string = "HC_POST_GATE";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_vk_can_fuse_rms_norm_gated(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 4;
+                ctx->fused_rms_norm_mode = RMS_NORM_GATED;
+                fusion_string = "RMS_NORM_GATED";
+                std::fill_n(op_srcs_fused_elementwise, 5, false);
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
                 ctx->num_additional_fused_ops = 3;
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
@@ -19388,6 +19464,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
 
+        if (keep_pattern(rms_norm_gated_pattern)) {
+            continue;
+        }
         if (keep_pattern(rms_norm_mul_add_mul_pattern)) {
             continue;
         }
@@ -19461,6 +19540,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(topk_moe_late_softmax, j) ||
                 match_pattern(snake_pattern, j) ||
                 in_qsa_pattern(j) ||
+                match_pattern(rms_norm_gated_pattern, j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
