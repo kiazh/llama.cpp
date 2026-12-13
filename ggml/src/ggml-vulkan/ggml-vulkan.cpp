@@ -12312,7 +12312,9 @@ void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_c
     pc.rms_partials = ctx->do_add_rms_partials;
     pc.out_scale = ctx->fused_multi_add_has_scale ? ctx->fused_multi_add_scale : 1.0f;
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, tensors[0], tensors[1], nullptr, dst, dst->op);
+    // trailing-scale form: dst is the SCALE node, but the pipeline is the multi_add one
+    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, tensors[0], tensors[1], nullptr, dst,
+                                                   ctx->fused_multi_add_has_scale ? GGML_OP_ADD : dst->op);
 
     if (pipeline == nullptr) {
         std::cerr << "ggml_vulkan: Error: Missing multi_add";
