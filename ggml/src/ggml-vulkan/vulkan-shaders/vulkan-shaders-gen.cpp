@@ -1062,6 +1062,7 @@ void process_shaders() {
         }
         string_to_spv("log_" + t, "log.comp", dict);
         string_to_spv("scale_" + t, "scale.comp", merge_maps(dict, {{"FLOAT_TYPE", "float"}}));
+        string_to_spv("scale_silu_" + t, "unary.comp", merge_maps(dict, {{"OP", "op_silu"}, {"PRE_SCALE", "1"}}));
 
         auto mul_dict = merge_maps(dict, {{"B_TYPE", dict.at("A_TYPE")}, {"FLOAT_TYPE", "float"}, {"UNARY_MUL_FUSION", "1"}});
         if (t == "bf16") {

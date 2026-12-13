@@ -91,6 +91,9 @@ float op_gelu_quick(float x) {
 }
 
 float op_silu(float x) {
+#if defined(PRE_SCALE)
+    x *= p.param1;
+#endif
     return x / (1.0f + exp(-x));
 }
 

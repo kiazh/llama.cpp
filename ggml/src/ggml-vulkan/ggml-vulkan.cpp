@@ -4188,6 +4188,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     CREATE_UNARY_OP(gelu_erf, GELU_ERF)
     CREATE_UNARY_OP(gelu_quick, GELU_QUICK)
     CREATE_UNARY_OP(silu, SILU)
+    ggml_vk_create_pipeline(device, device->pipeline_scale_silu[0], "scale_silu_f32", scale_silu_f32_len, scale_silu_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_scale_silu[1], "scale_silu_f16", scale_silu_f16_len, scale_silu_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_scale_silu[2], "scale_silu_bf16", scale_silu_bf16_len, scale_silu_bf16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     CREATE_UNARY_OP(relu, RELU)
     CREATE_UNARY_OP(xielu, XIELU)
     CREATE_UNARY_OP(neg, NEG)
@@ -13127,6 +13130,15 @@ void ggml_vk_scale(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_SCALE, std::move(p));
 }
 
+void ggml_vk_scale_silu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * scale, ggml_tensor * dst) {
+    const ggml_tensor * src0 = scale->src[0];
+    vk_op_unary_push_constants pc = vk_op_unary_push_constants_init(src0, dst);
+    pc.param1 = ggml_get_op_params_f32(scale, 0);
+    vk_pipeline pipeline = ctx->device->pipeline_scale_silu[ggml_vk_float_type_idx(src0->type)];
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_vk_op_f32<vk_op_unary_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_UNARY, std::move(pc), pipeline);
+}
+
 void ggml_vk_sqr(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_SQR, vk_op_unary_push_constants_init(src0, dst));
 }
@@ -15227,6 +15239,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         } else if (ctx->fused_hc_post_gate) {
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
+        } else if (ctx->fused_scale_silu) {
+            ggml_vk_scale_silu(ctx, compute_ctx, node, cgraph->nodes[node_idx + 1]);
         } else {
             ggml_vk_scale(ctx, compute_ctx, src0, node);
         }
@@ -16579,6 +16593,22 @@ static bool ggml_vk_can_fuse_unary_mul(const struct ggml_cgraph * cgraph, int un
     }
     return ggml_can_repeat(unary, mul->src[0]);
 }
+
+static bool ggml_vk_can_fuse_scale_silu(const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * scale = cgraph->nodes[node_idx];
+    const ggml_tensor * silu  = node_idx + 1 < cgraph->n_nodes ? cgraph->nodes[node_idx + 1] : nullptr;
+    if (silu == nullptr || silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(scale, 1) != 0.0f || !ggml_are_same_shape(scale->src[0], silu) ||
+        scale->src[0]->type != silu->type || silu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const enum ggml_op ops[] = { GGML_OP_SCALE, GGML_OP_UNARY };
+    const int outputs[] = { node_idx + 1 };
+    return ggml_can_fuse_subgraph(cgraph, node_idx, 2, ops, outputs, 1);
+}
+
 
 static bool ggml_vk_can_fuse_unary_mul_pair(const struct ggml_cgraph * cgraph, int node_idx) {
     const enum ggml_op ops[]    = { GGML_OP_UNARY, GGML_OP_MUL };
@@ -18665,6 +18695,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->fused_mul_mat_id_glu = dec.glu;
             ctx->fused_rms_norm_mode = (rms_norm_mode) dec.rms_mode;
         ctx->fused_multi_add_scale = dec.ma_scale;
+        ctx->fused_scale_silu = dec.scale_silu;
         ctx->fused_multi_add_has_scale = dec.ma_scale_on;
             fusion_string = dec.fusion_string;
             vk_fusion_cached = true;
@@ -18677,6 +18708,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_up_pre = false;
         ctx->fused_hc_down_norm = false;
         ctx->fused_mul_mat_id_glu = false;
+        ctx->fused_scale_silu = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         if (!ctx->device->disable_fusion) {
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
@@ -18754,6 +18786,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_up_pre = true;
                 fusion_string = "HC_UP_PRE";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_vk_can_fuse_scale_silu(cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_scale_silu = true;
+                fusion_string = "SCALE_SILU";
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
             } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
                        ggml_check_edges(cgraph, i, hc_post_gate_edges) &&
                        ggml_vk_can_fuse_hc_post_gate(cgraph, i)) {
@@ -18964,6 +19002,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             dec.hc_down = ctx->fused_hc_down_norm;
         dec.ma_scale = ctx->fused_multi_add_scale;
         dec.ma_scale_on = ctx->fused_multi_add_has_scale;
+        dec.scale_silu = ctx->fused_scale_silu;
             dec.glu = ctx->fused_mul_mat_id_glu;
             dec.rms_mode = (int) ctx->fused_rms_norm_mode;
         }

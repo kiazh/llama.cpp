@@ -1049,6 +1049,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_hc_up_pre_q8_0[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_scale_silu[3];
     vk_pipeline pipeline_hc_up_pre_q4_k[mul_mat_vec_max_cols];
     vk_pipeline pipeline_hc_down_norm_q8_0[mul_mat_vec_max_cols];
     vk_pipeline pipeline_top_k_mask_f16;
@@ -1492,6 +1493,7 @@ struct ggml_backend_vk_context {
         bool topk_scale = false, topk_qsa = false, hc_post = false, hc_up = false, hc_down = false, glu = false;
         int rms_mode = 0;
         float ma_scale = 1.0f;
+        bool scale_silu = false;
         bool ma_scale_on = false;
     };
     std::unordered_map<uint64_t, std::vector<vk_fusion_decision>> fusion_decision_cache;
@@ -1594,6 +1596,7 @@ struct ggml_backend_vk_context {
     bool fused_hc_up_pre {};
     bool fused_hc_down_norm {};
     bool fused_mul_mat_id_glu {};
+    bool fused_scale_silu {};
     float fused_multi_add_scale = 1.0f;
     bool fused_multi_add_has_scale = false;
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
