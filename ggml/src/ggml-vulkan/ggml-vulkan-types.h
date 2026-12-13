@@ -1392,6 +1392,7 @@ struct vk_gdn_prologue {
     bool y_dst;
     struct view { ggml_tensor * t; void * data; ggml_tensor * view_src; size_t view_offs; };
     std::vector<view> y_views;
+};
 
 // Command buffer reuse (port of PR 24720). A graph that is computed again with the same uid and node properties
 // replays the command buffers that were recorded the second time it was computed.
