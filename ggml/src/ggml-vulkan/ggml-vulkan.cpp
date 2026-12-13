@@ -15481,7 +15481,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_SUM_ROWS:
-        ggml_vk_sum_rows(ctx, compute_ctx, src0, node);
+        // gated form writes the final SIGMOID node's tensor, not the SUM_ROWS intermediate
+        ggml_vk_sum_rows(ctx, compute_ctx, src0, ctx->fused_sr_gate_on ? cgraph->nodes[node_idx + 7] : node);
 
         break;
     case GGML_OP_CUMSUM:
