@@ -581,6 +581,7 @@ struct vk_op_multi_add_push_constants {
     uint32_t nb[MAX_PARAMETER_COUNT][4];
 
     uint32_t rms_partials;
+    float out_scale;
 };
 
 static_assert(MAX_PARAMETER_COUNT == 12);

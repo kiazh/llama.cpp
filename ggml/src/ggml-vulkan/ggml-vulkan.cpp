@@ -11049,10 +11049,11 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 return nullptr;
             }
             if (ctx->num_additional_fused_ops > 0) {
+                const uint32_t ma_idx = ctx->num_additional_fused_ops - (ctx->fused_multi_add_has_scale ? 1 : 0);
                 if (ctx->do_add_rms_partials) {
-                    return ctx->device->pipeline_multi_add_rms[ctx->num_additional_fused_ops];
+                    return ctx->device->pipeline_multi_add_rms[ma_idx];
                 } else {
-                    return ctx->device->pipeline_multi_add[ctx->num_additional_fused_ops];
+                    return ctx->device->pipeline_multi_add[ma_idx];
                 }
             }
             if (ctx->do_add_rms_partials) {
@@ -12252,16 +12253,18 @@ void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_c
     const ggml_tensor *first_node = cgraph->nodes[node_idx];
     const ggml_tensor *dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
 
+    const int32_t n_adds = ctx->num_additional_fused_ops - (ctx->fused_multi_add_has_scale ? 1 : 0);
+
     // Make a list of all the tensors used by the op.
     // Last element of the list is the dest tensor.
     const ggml_tensor *tensors[MAX_PARAMETER_COUNT];
-    uint32_t num_srcs = ctx->num_additional_fused_ops + 2;
+    uint32_t num_srcs = n_adds + 2;
     uint32_t num_tensors = num_srcs + 1;
     GGML_ASSERT(num_tensors + ctx->do_add_rms_partials <= MAX_PARAMETER_COUNT);
 
     tensors[0] = first_node->src[0];
     tensors[1] = first_node->src[1];
-    for (int32_t i = 0; i < ctx->num_additional_fused_ops; ++i) {
+    for (int32_t i = 0; i < n_adds; ++i) {
         // check whether the previous result is src[0] or src[1]
         if (cgraph->nodes[node_idx + i] == cgraph->nodes[node_idx + i + 1]->src[0]) {
             tensors[i+2] = cgraph->nodes[node_idx + i + 1]->src[1];
@@ -12285,6 +12288,7 @@ void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_c
         pc.nb[i][3] = (uint32_t)t->nb[3] / sizeof(float);
     }
     pc.rms_partials = ctx->do_add_rms_partials;
+    pc.out_scale = ctx->fused_multi_add_has_scale ? ctx->fused_multi_add_scale : 1.0f;
 
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, tensors[0], tensors[1], nullptr, dst, dst->op);
 
@@ -17460,6 +17464,8 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
 }
 
 uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    ctx->fused_multi_add_has_scale = false;
+    ctx->fused_multi_add_scale = 1.0f;
 
     const ggml_tensor *first_node = cgraph->nodes[node_idx];
     if (first_node->op != GGML_OP_ADD) {
@@ -17504,9 +17510,33 @@ uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml
         num_adds--;
     }
 
-    // a single add is not "fused", so just return zero
+    // a single add is not "fused", so just return zero (unless a trailing scale makes it two ops)
     if (num_adds == 1) {
+        const ggml_tensor * tnode = node_idx + 1 < cgraph->n_nodes ? cgraph->nodes[node_idx + 1] : nullptr;
+        if (tnode != nullptr && tnode->op == GGML_OP_SCALE && tnode->src[0] == first_node &&
+            tnode->type == GGML_TYPE_F32 && ggml_are_same_shape(first_node, tnode) &&
+            ggml_get_op_params_f32(tnode, 1) == 0.0f &&
+            ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_ADD, GGML_OP_SCALE }, { node_idx + 1 })) {
+            ctx->fused_multi_add_has_scale = true;
+            ctx->fused_multi_add_scale = ggml_get_op_params_f32(tnode, 0);
+            return 2;
+        }
         return 0;
+    }
+    if (num_adds < MAX_FUSED_ADDS) {
+        const ggml_tensor * tnode = node_idx + num_adds < cgraph->n_nodes ? cgraph->nodes[node_idx + num_adds] : nullptr;
+        if (tnode != nullptr && tnode->op == GGML_OP_SCALE && tnode->src[0] == cgraph->nodes[node_idx + num_adds - 1] &&
+            tnode->type == GGML_TYPE_F32 && ggml_are_same_shape(first_node, tnode) &&
+            ggml_get_op_params_f32(tnode, 1) == 0.0f) {
+            ggml_op ops[MAX_FUSED_ADDS + 1];
+            for (int32_t i = 0; i < num_adds; ++i) { ops[i] = GGML_OP_ADD; }
+            ops[num_adds] = GGML_OP_SCALE;
+            if (ggml_can_fuse(cgraph, node_idx, ops, num_adds + 1)) {
+                ctx->fused_multi_add_has_scale = true;
+                ctx->fused_multi_add_scale = ggml_get_op_params_f32(tnode, 0);
+                return num_adds + 1;
+            }
+        }
     }
     return num_adds;
 }
@@ -18634,6 +18664,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->fused_hc_down_norm = dec.hc_down;
             ctx->fused_mul_mat_id_glu = dec.glu;
             ctx->fused_rms_norm_mode = (rms_norm_mode) dec.rms_mode;
+        ctx->fused_multi_add_scale = dec.ma_scale;
+        ctx->fused_multi_add_has_scale = dec.ma_scale_on;
             fusion_string = dec.fusion_string;
             vk_fusion_cached = true;
         }
@@ -18930,6 +18962,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             dec.hc_post = ctx->fused_hc_post_gate;
             dec.hc_up = ctx->fused_hc_up_pre;
             dec.hc_down = ctx->fused_hc_down_norm;
+        dec.ma_scale = ctx->fused_multi_add_scale;
+        dec.ma_scale_on = ctx->fused_multi_add_has_scale;
             dec.glu = ctx->fused_mul_mat_id_glu;
             dec.rms_mode = (int) ctx->fused_rms_norm_mode;
         }

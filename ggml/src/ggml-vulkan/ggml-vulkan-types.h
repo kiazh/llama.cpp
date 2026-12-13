@@ -1491,6 +1491,8 @@ struct ggml_backend_vk_context {
         int topk_mode = 0;
         bool topk_scale = false, topk_qsa = false, hc_post = false, hc_up = false, hc_down = false, glu = false;
         int rms_mode = 0;
+        float ma_scale = 1.0f;
+        bool ma_scale_on = false;
     };
     std::unordered_map<uint64_t, std::vector<vk_fusion_decision>> fusion_decision_cache;
     // stage-0 replay probe snapshots (env GGML_VK_REPLAY_PROBE): first-seen node data ptrs + scratch handles per graph key
@@ -1592,6 +1594,8 @@ struct ggml_backend_vk_context {
     bool fused_hc_up_pre {};
     bool fused_hc_down_norm {};
     bool fused_mul_mat_id_glu {};
+    float fused_multi_add_scale = 1.0f;
+    bool fused_multi_add_has_scale = false;
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

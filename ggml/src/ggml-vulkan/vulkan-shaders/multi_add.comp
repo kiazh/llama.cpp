@@ -20,6 +20,7 @@ layout (push_constant) uniform parameter2
     uint nb[12][4];
 
     uint rms_partials;
+    float out_scale;
 } p;
 
 // No readonly/writeonly decorations. Workaround for MoltenVK Bug, see https://github.com/ggml-org/llama.cpp/issues/15498
@@ -163,6 +164,7 @@ void main() {
         [[unroll]] for (uint s = 0; s < num_srcs; ++s) {
             sum += load_a(s, src_idx(s, i00, i01, i02, i03));
         }
+        sum *= p.out_scale;
         sum_sq += sum*sum;
         store_d(num_srcs, dst_idx(i00, i01, i02, i03), sum);
 
