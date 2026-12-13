@@ -378,22 +378,28 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     ggml_tensor * lo = nullptr;
     ggml_tensor * inject = nullptr;
+    ggml_tensor * lo_inject = nullptr;
+    int64_t n_lo = 0;
     if (w_down_inject) {
         // one matmul for both: the hc_down rows, then the hc_inject rows
-        const int64_t n_lo = w_down_inject->ne[1] - hc;
-        ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
+        n_lo = w_down_inject->ne[1] - hc;
+        lo_inject = build_lora_mm(w_down_inject, xn);
         // both halves use 1/hc, but scale them apart: the inject scale then starts the
         // scale -> sigmoid -> scale -> hc_post chain of build_hc_combine, which backends fuse
         // (one scale over both rows has two users, which stops the fusion)
         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
         lo     = ggml_scale(ctx0, lo, 1.0f / (float) hc);
-        inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
-        inject = ggml_scale(ctx0, inject, 1.0f / (float) hc);
-        cb(inject, "hc_inject", il);
     } else {
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
     }
     lo = ggml_silu(ctx0, lo);
+    if (w_down_inject) {
+        // inject half after the lo silu so scale->silu are adjacent (backend fuses them);
+        // the inject scale still starts the hc_post_gate chain in build_hc_combine
+        inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        inject = ggml_scale(ctx0, inject, 1.0f / (float) hc);
+        cb(inject, "hc_inject", il);
+    }
     ggml_tensor * gate = build_lora_mm(w_up, lo);
     cb(gate, "hc_gate", il);
 
@@ -1271,14 +1277,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token);
-        // built before the shared FFN so down_mm -> mul -> add are consecutive (backend fuses the tail)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        cb(shared_gate, "shared_expert_gate", il);
-
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
-
         ggml_tensor * ffn_shexp =
             build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL,
@@ -1287,6 +1285,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
+
+        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        cb(shared_gate, "shared_expert_gate", il);
+
+        shared_gate = ggml_sigmoid(ctx0, shared_gate);
+        cb(shared_gate, "shared_expert_gate_sigmoid", il);
 
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);

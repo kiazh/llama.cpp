@@ -17500,6 +17500,19 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
 
 static bool ggml_vk_can_fuse_mul_mat_mul_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ggml_vk_can_fuse(ctx, cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL, GGML_OP_ADD })) {
+        static long dbg_rej = 0;
+        if (getenv("GGML_VK_COUNT_FUSIONS") != nullptr && dbg_rej < 12 &&
+            cgraph->nodes[node_idx]->op == GGML_OP_MUL_MAT && cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL &&
+            cgraph->nodes[node_idx + 2]->op == GGML_OP_ADD) {
+            const ggml_tensor * mm = cgraph->nodes[node_idx];
+            const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+            const ggml_tensor * add = cgraph->nodes[node_idx + 2];
+            fprintf(stderr, "[MMMA] rejA node=%d mm=%s mulsrc0=%s addsrc0=%s addsrc1=%s mmtype=%d mulsrc1ne0=%lld\n", node_idx,
+                    mm->name, mul->src[0]->name, add->src[0]->name, add->src[1]->name, (int) mm->type,
+                    (long long) (mul->src[1] ? mul->src[1]->ne[0] : -1));
+            fflush(stderr);
+            dbg_rej++;
+        }
         return false;
     }
     const ggml_tensor * mm   = cgraph->nodes[node_idx];
@@ -17508,6 +17521,14 @@ static bool ggml_vk_can_fuse_mul_mat_mul_add(ggml_backend_vk_context * ctx, cons
     if (gate == nullptr || mul->src[0] != mm || gate->ne[0] != 1 || gate->nb[1] != sizeof(float) ||
         gate->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || mm->src[2] != nullptr ||
         !ggml_are_same_shape(mm, mul)) {
+        static long dbg_rej2 = 0;
+        if (getenv("GGML_VK_COUNT_FUSIONS") != nullptr && dbg_rej2 < 8) {
+            fprintf(stderr, "[MMMA] rejB gate=%p src0match=%d ne0=%lld nb1=%zu gtype=%d mmtype=%d src2=%p\n",
+                    (void *) gate, (int) (mul->src[0] == mm), (long long) (gate ? gate->ne[0] : -1),
+                    gate ? gate->nb[1] : (size_t) 0, gate ? (int) gate->type : -1, (int) mm->type, (void *) mm->src[2]);
+            fflush(stderr);
+            dbg_rej2++;
+        }
         return false;
     }
     return true;
@@ -19019,6 +19040,19 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto & dec = (*fusion_decisions_cur)[i];
             dec.num_additional = ctx->num_additional_fused_ops;
             dec.fusion_string = fusion_string;
+        if (fusion_string != nullptr && getenv("GGML_VK_COUNT_FUSIONS") != nullptr) {
+            static long fus_counts[64] = {};
+            static const char * fus_names[64] = {};
+            int slot = -1;
+            for (int k = 0; k < 64; ++k) { if (fus_names[k] == fusion_string || (fus_names[k] && strcmp(fus_names[k], fusion_string) == 0)) { slot = k; break; } }
+            if (slot < 0) { for (int k = 0; k < 64; ++k) { if (!fus_names[k]) { slot = k; fus_names[k] = fusion_string; break; } } }
+            if (slot >= 0 && ++fus_counts[slot] % 1000 == 0) {
+                fprintf(stderr, "[FUSMAP]");
+                for (int k = 0; k < 64; ++k) { if (fus_names[k]) { fprintf(stderr, " %s=%ld", fus_names[k], fus_counts[k]); } }
+                fprintf(stderr, "\n");
+                fflush(stderr);
+            }
+        }
             dec.write_mask = ctx->fused_ops_write_mask;
             dec.topk_mode = (int) ctx->fused_topk_moe_mode;
             dec.topk_scale = ctx->fused_topk_moe_scale;
