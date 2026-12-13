@@ -605,6 +605,8 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { G
 
 static constexpr std::initializer_list<ggml_op> rms_norm_gated_pattern       { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
 
+static constexpr std::initializer_list<ggml_op> sum_rows_gate_pattern        { GGML_OP_SUM_ROWS, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_CLAMP, GGML_OP_SQRT, GGML_OP_MUL, GGML_OP_UNARY };
+
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
@@ -1037,6 +1039,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
     vk_pipeline pipeline_sum_rows_f32;
     vk_pipeline pipeline_sum_rows_short_f32;
+    vk_pipeline pipeline_sum_rows_gate_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
@@ -1503,6 +1506,9 @@ struct ggml_backend_vk_context {
         bool ma_scale_on = false;
         float mm_out_scale = 1.0f;
         bool mm_out_scale_on = false;
+        float sr_gate_scale = 1.0f;
+        float sr_gate_clamp_min = 0.0f;
+        bool sr_gate_on = false;
     };
     std::unordered_map<uint64_t, std::vector<vk_fusion_decision>> fusion_decision_cache;
     // stage-0 replay probe snapshots (env GGML_VK_REPLAY_PROBE): first-seen node data ptrs + scratch handles per graph key
@@ -1609,6 +1615,9 @@ struct ggml_backend_vk_context {
     bool fused_multi_add_has_scale = false;
     float fused_mm_out_scale = 1.0f;
     bool fused_mm_out_scale_on = false;
+    float fused_sr_gate_scale = 1.0f;
+    float fused_sr_gate_clamp_min = 0.0f;
+    bool fused_sr_gate_on = false;
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

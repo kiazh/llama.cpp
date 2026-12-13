@@ -44,6 +44,12 @@ void main() {
     }
 
     if (col == 0) {
+#if SUM_ROWS_GATE
+        const FLOAT_TYPE t = tmp[0] * weight;
+        const FLOAT_TYPE g = sign(t) * sqrt(max(abs(t), FLOAT_TYPE(p.clamp_min)));
+        data_d[dst_idx] = D_TYPE(FLOAT_TYPE(1.0f) / (FLOAT_TYPE(1.0f) + exp(-g)));
+#else
         data_d[dst_idx] = D_TYPE(tmp[0] * weight);
+#endif
     }
 }

@@ -4334,6 +4334,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_short_f32, "sum_rows_short_f32", sum_rows_short_f32_len, sum_rows_short_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {256, 1, 1}, { 256 }, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_sum_rows_gate_f32, "sum_rows_gate_f32", sum_rows_gate_f32_len, sum_rows_gate_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32_wg512, "cross_entropy_loss_f32_wg512", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32, "cross_entropy_loss_back_f32", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
@@ -14208,6 +14209,12 @@ void ggml_vk_sum(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
 
 void ggml_vk_sum_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     vk_op_sum_rows_push_constants p = vk_op_sum_rows_push_constants_init(src0, dst, src0->ne[0]);
+    if (ctx->fused_sr_gate_on) {
+        p.weight = ctx->fused_sr_gate_scale;
+        p.clamp_min = ctx->fused_sr_gate_clamp_min;
+        ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_SUM_ROWS, p, ctx->device->pipeline_sum_rows_gate_f32);
+        return;
+    }
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_SUM_ROWS, p);
 }
 
@@ -16648,6 +16655,88 @@ static bool ggml_vk_can_fuse_unary_mul(const struct ggml_cgraph * cgraph, int un
     return ggml_can_repeat(unary, mul->src[0]);
 }
 
+// [SUM_ROWS, SCALE, ABS, CLAMP, SQRT, SGN, MUL, SIGMOID] (unaries in DFS order):
+// PLE signed-sqrt gate (qwen4exp build_ple) folds into the sum_rows epilogue.
+static bool ggml_vk_can_fuse_sum_rows_gate(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool disable = getenv("GGML_VK_PLE_GATE_DISABLE") != nullptr;
+    if (disable) {
+        return false;
+    }
+    // manual pattern + use check (generic chain check rejects SCALE's two in-pattern uses)
+    if (node_idx + 7 >= cgraph->n_nodes) {
+        return false;
+    }
+    {
+        int pj = 0;
+        for (ggml_op op : sum_rows_gate_pattern) {
+            if (cgraph->nodes[node_idx + pj++]->op != op) {
+                return false;
+            }
+        }
+        for (int j = node_idx; j < node_idx + 7; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            for (int k = 0; k < cgraph->n_nodes; ++k) {
+                if (k >= node_idx && k <= node_idx + 7) {
+                    continue;
+                }
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (cgraph->nodes[k]->src[s] == t) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    const ggml_tensor * sumr  = cgraph->nodes[node_idx];
+    const ggml_tensor * scale = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * mul   = cgraph->nodes[node_idx + 6];
+    const ggml_tensor * sig   = cgraph->nodes[node_idx + 7];
+
+    if (scale->src[0] != sumr || ggml_get_op_params_f32(scale, 1) != 0.0f ||
+        sumr->src[0] == nullptr || sumr->src[0]->type != GGML_TYPE_F32 || sumr->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const ggml_tensor * unaries[4] = { nullptr, nullptr, nullptr, nullptr };
+    const ggml_tensor * mag = nullptr;
+    const ggml_tensor * sgn = nullptr;
+    for (int j = node_idx + 2; j <= node_idx + 5; ++j) {
+        const ggml_tensor * u = cgraph->nodes[j];
+        if (u->op == GGML_OP_CLAMP) {
+            unaries[1] = u;
+        } else if (u->op == GGML_OP_SQRT) {
+            unaries[2] = u;
+        } else if (u->op == GGML_OP_UNARY && ggml_get_unary_op(u) == GGML_UNARY_OP_ABS) {
+            unaries[0] = u;
+        } else if (u->op == GGML_OP_UNARY && ggml_get_unary_op(u) == GGML_UNARY_OP_SGN) {
+            unaries[3] = u;
+        } else {
+            return false;
+        }
+    }
+    if (unaries[0] == nullptr || unaries[1] == nullptr || unaries[2] == nullptr || unaries[3] == nullptr) {
+        return false;
+    }
+    mag = unaries[2];
+    sgn = unaries[3];
+    if (unaries[0]->src[0] != scale || unaries[1]->src[0] != unaries[0] ||
+        unaries[2]->src[0] != unaries[1] || unaries[3]->src[0] != scale) {
+        return false;
+    }
+    const float clamp_min = ggml_get_op_params_f32(unaries[1], 0);
+    const float clamp_max = ggml_get_op_params_f32(unaries[1], 1);
+    if (!(clamp_min >= 0.0f) || !std::isinf(clamp_max) || clamp_max < 0.0f) {
+        return false;
+    }
+    const ggml_tensor * mul_a = mul->src[0] == sgn ? mul->src[1] : mul->src[0];
+    if ((mul->src[0] != sgn && mul->src[1] != sgn) || mul_a != mag ||
+        ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mul ||
+        get_misalign_bytes(ctx, sumr->src[0]) != 0 || get_misalign_bytes(ctx, sig) != 0) {
+        return false;
+    }
+    return true;
+}
+
 static bool ggml_vk_can_fuse_scale_silu(const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * scale = cgraph->nodes[node_idx];
     const ggml_tensor * silu  = node_idx + 1 < cgraph->n_nodes ? cgraph->nodes[node_idx + 1] : nullptr;
@@ -18853,6 +18942,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_multi_add_has_scale = dec.ma_scale_on;
             ctx->fused_mm_out_scale = dec.mm_out_scale;
             ctx->fused_mm_out_scale_on = dec.mm_out_scale_on;
+            ctx->fused_sr_gate_scale = dec.sr_gate_scale;
+            ctx->fused_sr_gate_clamp_min = dec.sr_gate_clamp_min;
+            ctx->fused_sr_gate_on = dec.sr_gate_on;
             fusion_string = dec.fusion_string;
             vk_fusion_cached = true;
         }
@@ -18867,6 +18959,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_scale_silu = false;
         ctx->fused_mm_out_scale_on = false;
         ctx->fused_mm_out_scale = 1.0f;
+        ctx->fused_sr_gate_on = false;
+        ctx->fused_sr_gate_scale = 1.0f;
+        ctx->fused_sr_gate_clamp_min = 0.0f;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         if (!ctx->device->disable_fusion) {
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
@@ -18959,6 +19054,19 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_up_pre = true;
                 fusion_string = "HC_UP_PRE";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_vk_can_fuse_sum_rows_gate(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 7;
+                ctx->fused_sr_gate_on = true;
+                ctx->fused_sr_gate_scale = ggml_get_op_params_f32(cgraph->nodes[i + 1], 0);
+                ctx->fused_sr_gate_clamp_min = 0.0f;
+                for (int j = i + 2; j <= i + 5; ++j) {
+                    if (cgraph->nodes[j]->op == GGML_OP_CLAMP) {
+                        ctx->fused_sr_gate_clamp_min = ggml_get_op_params_f32(cgraph->nodes[j], 0);
+                    }
+                }
+                { static long n_srg = 0; if (getenv("GGML_VK_COUNT_FUSIONS") != nullptr && ++n_srg % 200 == 0) { fprintf(stderr, "[FUSION] SUM_ROWS_GATE fires=%ld\n", n_srg); fflush(stderr); } }
+                fusion_string = "SUM_ROWS_GATE";
+                std::fill_n(op_srcs_fused_elementwise, 8, false);
             } else if (ggml_vk_can_fuse_scale_silu(cgraph, i)) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_scale_silu = true;
@@ -19183,6 +19291,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         dec.scale_silu = ctx->fused_scale_silu;
             dec.mm_out_scale = ctx->fused_mm_out_scale;
             dec.mm_out_scale_on = ctx->fused_mm_out_scale_on;
+            dec.sr_gate_scale = ctx->fused_sr_gate_scale;
+            dec.sr_gate_clamp_min = ctx->fused_sr_gate_clamp_min;
+            dec.sr_gate_on = ctx->fused_sr_gate_on;
             dec.glu = ctx->fused_mul_mat_id_glu;
             dec.rms_mode = (int) ctx->fused_rms_norm_mode;
         }
@@ -19467,6 +19578,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rms_norm_gated_pattern)) {
             continue;
         }
+        if (keep_pattern(sum_rows_gate_pattern)) {
+            continue;
+        }
         if (keep_pattern(rms_norm_mul_add_mul_pattern)) {
             continue;
         }
@@ -19541,6 +19655,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(snake_pattern, j) ||
                 in_qsa_pattern(j) ||
                 match_pattern(rms_norm_gated_pattern, j) ||
+                match_pattern(sum_rows_gate_pattern, j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
