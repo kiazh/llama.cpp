@@ -1049,6 +1049,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_hc_up_pre_q8_0[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_hc_up_pre_q4_k[mul_mat_vec_max_cols];
     vk_pipeline pipeline_hc_down_norm_q8_0[mul_mat_vec_max_cols];
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;

@@ -4400,6 +4400,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
         // 8 = E_PER_WG in hc_up_pre.comp
         ggml_vk_create_pipeline2(device, device->pipeline_hc_up_pre_q8_0[i], "hc_up_pre_q8_0_" + std::to_string(i + 1), hc_up_pre_q8_0_len, hc_up_pre_q8_0_data, "main", 4, sizeof(vk_op_hc_up_pre_push_constants), {8, 1, 1}, { i + 1 }, 1);
+        ggml_vk_create_pipeline2(device, device->pipeline_hc_up_pre_q4_k[i], "hc_up_pre_q4_k_" + std::to_string(i + 1), hc_up_pre_q4_k_len, hc_up_pre_q4_k_data, "main", 4, sizeof(vk_op_hc_up_pre_push_constants), {8, 1, 1}, { i + 1 }, 1);
     }
 
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
@@ -8728,7 +8729,8 @@ static void ggml_vk_hc_up_pre(ggml_backend_vk_context * ctx, vk_context& subctx,
     const ggml_tensor * x  = hc_pre->src[0];
 
     const uint32_t n_tokens = (uint32_t) lo->ne[1];
-    vk_pipeline pipeline = ctx->device->pipeline_hc_up_pre_q8_0[n_tokens - 1];
+    vk_pipeline pipeline = w->type == GGML_TYPE_Q4_K ? ctx->device->pipeline_hc_up_pre_q4_k[n_tokens - 1]
+                                                     : ctx->device->pipeline_hc_up_pre_q8_0[n_tokens - 1];
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -16616,6 +16618,8 @@ static bool ggml_vk_can_fuse_hc_down_norm(const ggml_backend_vk_context * ctx, c
 }
 
 static bool ggml_vk_can_fuse_hc_up_pre(const struct ggml_cgraph * cgraph, int node_idx) {
+    static bool dbg_on  = getenv("GGML_VK_HCUP_DEBUG") != nullptr;
+    static long dbg_n   = 0;
     static const bool disabled = getenv("GGML_VK_DISABLE_HC_UP_PRE") != nullptr;
     if (disabled) {
         return false;
@@ -16632,24 +16636,39 @@ static bool ggml_vk_can_fuse_hc_up_pre(const struct ggml_cgraph * cgraph, int no
         ggml_get_op_params_f32(scale, 1) != 0.0f ||
         ggml_get_op_params_i32(hc_pre, 1) == 0 ||   // gated
         mm->src[2] != nullptr) {
+        if (dbg_on && dbg_n < 12) { fprintf(stderr, "[HCUP] reject A op=%d scalebias=%g gated=%d src2=%p\n", (int) ggml_get_unary_op(silu), (double) ggml_get_op_params_f32(scale, 1), (int) ggml_get_op_params_i32(hc_pre, 1), (void *) mm->src[2]); fflush(stderr); }
+        dbg_n++;
         return false;
     }
-    if (lo->type != GGML_TYPE_F32 || w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 ||
+    if (lo->type != GGML_TYPE_F32 || (w->type != GGML_TYPE_Q8_0 && !(w->type == GGML_TYPE_Q4_K && getenv("GGML_VK_HC_UP_PRE_Q4K") != nullptr)) || x->type != GGML_TYPE_F32 ||
         mm->type != GGML_TYPE_F32 || hc_pre->type != GGML_TYPE_F32) {
+        if (dbg_on && dbg_n < 12) { fprintf(stderr, "[HCUP] reject B lo=%d w=%d x=%d mm=%d hcpre=%d\n", (int) lo->type, (int) w->type, (int) x->type, (int) mm->type, (int) hc_pre->type); fflush(stderr); }
+        dbg_n++;
         return false;
     }
     // shader limits: K in whole blocks and at most K_MAX, hc 4, a verify-sized batch
     const int64_t K = w->ne[0];
     const int64_t n_tokens = lo->ne[1];
-    if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1 || K % 32 != 0 || K > 512) {
+    if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1 || K % 32 != 0 || K > 512 || (w->type == GGML_TYPE_Q4_K && K % 256 != 0)) {
+        if (dbg_on && dbg_n < 12) { fprintf(stderr, "[HCUP] reject C K=%lld w=[%lld,%lld,%lld,%lld] contig=%d\n", (long long) K, (long long) w->ne[0], (long long) w->ne[1], (long long) w->ne[2], (long long) w->ne[3], (int) ggml_is_contiguous(w)); fflush(stderr); }
+        dbg_n++;
         return false;
     }
     if (lo->ne[0] != K || lo->nb[0] != sizeof(float) || lo->ne[2] != 1 || lo->ne[3] != 1 ||
         n_tokens < 1 || n_tokens > (int64_t) mul_mat_vec_max_cols) {
+        if (dbg_on && dbg_n < 12) { fprintf(stderr, "[HCUP] reject D K=%lld lo=[%lld,%lld,%lld,%lld] nt=%lld maxcols=%d\n", (long long) K, (long long) lo->ne[0], (long long) lo->ne[1], (long long) lo->ne[2], (long long) lo->ne[3], (long long) n_tokens, (int) mul_mat_vec_max_cols); fflush(stderr); }
+        dbg_n++;
         return false;
     }
-    return x->ne[1] == 4 && x->ne[0] * 4 == w->ne[1] && x->ne[2] == n_tokens && x->ne[3] == 1 &&
-           hc_pre->ne[0] == x->ne[0] && hc_pre->ne[1] == n_tokens;
+    if (!(x->ne[1] == 4 && x->ne[0] * 4 == w->ne[1] && x->ne[2] == n_tokens && x->ne[3] == 1 &&
+           hc_pre->ne[0] == x->ne[0] && hc_pre->ne[1] == n_tokens)) {
+        if (dbg_on && dbg_n < 12) { fprintf(stderr, "[HCUP] reject E x=[%lld,%lld,%lld,%lld] wne1=%lld nt=%lld hcpre=[%lld,%lld]\n", (long long) x->ne[0], (long long) x->ne[1], (long long) x->ne[2], (long long) x->ne[3], (long long) w->ne[1], (long long) n_tokens, (long long) hc_pre->ne[0], (long long) hc_pre->ne[1]); fflush(stderr); }
+        dbg_n++;
+        return false;
+    }
+    if (dbg_on && dbg_n < 12) { fprintf(stderr, "[HCUP] ACCEPT K=%lld nt=%lld\n", (long long) K, (long long) n_tokens); fflush(stderr); }
+    dbg_n++;
+    return true;
 }
 
 static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
