@@ -1303,6 +1303,8 @@ string_to_spv("hc_up_pre_q4_k",   "hc_up_pre_q4k.comp", {{"DATA_A_Q4_K", "1"}});
 #endif
 
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+    string_to_spv("ssm_conv2seg_f32", "ssm_conv2seg.comp", {{"A_TYPE", "float"}});
+    string_to_spv("ssm_conv2seg_store_f32", "ssm_conv2seg.comp", {{"A_TYPE", "float"}, {"SSM2SEG_MODE", "1"}});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 

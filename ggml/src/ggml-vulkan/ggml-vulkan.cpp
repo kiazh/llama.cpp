@@ -4665,6 +4665,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv2seg_f32, "ssm_conv2seg_f32", ssm_conv2seg_f32_len, ssm_conv2seg_f32_data, "main", 5, sizeof(vk_op_ssm_conv2seg_push_constants), {32, 16, 1}, {32, 16}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv2seg_store_f32, "ssm_conv2seg_store_f32", ssm_conv2seg_store_f32_len, ssm_conv2seg_store_f32_data, "main", 5, sizeof(vk_op_ssm_conv2seg_push_constants), {32, 16, 1}, {32, 16}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_opt_step_adamw_f32, "opt_step_adamw_f32", opt_step_adamw_f32_len, opt_step_adamw_f32_data, "main", 5, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
@@ -13002,6 +13004,67 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
         pc, elements);
 }
 
+// qwen4_ssm_conv2seg: two-segment SSM conv (state | x) + fused rollback-slot store.
+// srcs: [0]=state [n_cols,ch,seqs], [1]=x [ch,Tflat], [2]=kernel [nc,ch], [3]=conv_states cache.
+// op_params[INTERNAL+0]=K slots, +1=cell_offs(elems), +2=slot_stride(elems), +3=seq_stride(elems).
+static void ggml_vk_qwen4_ssm_conv2seg(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const ggml_tensor * state = dst->src[0];
+    const ggml_tensor * x     = dst->src[1];
+    const ggml_tensor * kern  = dst->src[2];
+    const ggml_tensor * cache = dst->src[3];
+
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+                kern->type == GGML_TYPE_F32 && cache->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+
+    const uint32_t n_cols = (uint32_t) state->ne[0];
+    const uint32_t n_t    = (uint32_t) dst->ne[1];
+    const uint32_t n_s    = (uint32_t) dst->ne[2];
+    const uint32_t nr     = (uint32_t) dst->ne[0];
+    const uint32_t nc     = (uint32_t) kern->ne[0];
+    const uint32_t K      = (uint32_t) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const uint32_t Kw     = std::min(n_t, K);
+
+    vk_op_ssm_conv2seg_push_constants pc = {
+        (uint32_t) (state->nb[1] / sizeof(float)), (uint32_t) (state->nb[2] / sizeof(float)),
+        (uint32_t) (x->nb[0] / sizeof(float)), (uint32_t) (x->nb[1] / sizeof(float)),
+        (uint32_t) (kern->nb[1] / sizeof(float)),
+        (uint32_t) (dst->nb[1] / sizeof(float)), (uint32_t) (dst->nb[2] / sizeof(float)),
+        nc, n_cols, n_t, n_s, nr,
+        K, Kw,
+        (uint32_t) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1),
+        (uint32_t) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2),
+        (uint32_t) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 3),
+        n_cols,
+    };
+
+    vk_pipeline conv_pl = ctx->device->pipeline_ssm_conv2seg_f32;
+    vk_pipeline store_pl = ctx->device->pipeline_ssm_conv2seg_store_f32;
+    GGML_ASSERT(conv_pl != nullptr && store_pl != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, conv_pl, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, store_pl, 1);
+
+    const vk_subbuffer a_buf     = ggml_vk_tensor_subbuffer(ctx, state);
+    const vk_subbuffer x_buf     = ggml_vk_tensor_subbuffer(ctx, x);
+    const vk_subbuffer kern_buf  = ggml_vk_tensor_subbuffer(ctx, kern);
+    const vk_subbuffer dst_buf   = ggml_vk_tensor_subbuffer(ctx, dst);
+    const vk_subbuffer cache_buf = ggml_vk_tensor_subbuffer(ctx, cache);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, conv_pl, { a_buf, x_buf, kern_buf, dst_buf, cache_buf }, pc,
+                              { CEIL_DIV(nr, 32u), CEIL_DIV(n_t, 16u), n_s });
+    if (Kw > 0) {
+        ggml_vk_dispatch_pipeline(ctx, subctx, store_pl, { a_buf, x_buf, kern_buf, dst_buf, cache_buf }, pc,
+                                  { CEIL_DIV(nr, 32u), CEIL_DIV(Kw, 16u), n_s });
+    }
+}
+
+static bool vk_qwen4_ssm_conv2seg_supported(const ggml_tensor * op, const vk_device & device) {
+    GGML_UNUSED(device);
+    return op->src[0] && op->src[1] && op->src[2] && op->src[3] &&
+           op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+           op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
+           op->type == GGML_TYPE_F32;
+}
+
 void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * conv = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = conv->src[0];
@@ -15641,6 +15704,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             ggml_vk_internal_cache_book(ctx, compute_ctx, node);
         } else if (id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0) {
             ggml_vk_internal_cache_fill(ctx, compute_ctx, node);
+        } else if (id != nullptr && strcmp(id, "qwen4_ssm_conv2seg") == 0) {
+            ggml_vk_qwen4_ssm_conv2seg(ctx, compute_ctx, node);
         } else {
             return false;
         }
@@ -20173,6 +20238,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
             if (strcmp(id, "ggml_internal_cache_fill") == 0) {
                 return vk_internal_cache_fill_supported(op, device);
+            }
+            if (strcmp(id, "qwen4_ssm_conv2seg") == 0) {
+                return vk_qwen4_ssm_conv2seg_supported(op, device);
             }
             return false;
         }

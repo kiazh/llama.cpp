@@ -1,0 +1,64 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+#include "types.glsl"
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(constant_id = 1) const uint TOKENS_PER_WG = 16;
+#ifndef SSM2SEG_MODE
+#define SSM2SEG_MODE 0
+#endif
+layout(constant_id = 2) const uint MODE = SSM2SEG_MODE; // 0 = conv, 1 = rollback-slot store
+
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer ABuf { float a[]; };
+layout(binding = 1) readonly buffer XBuf { float x[]; };
+layout(binding = 2) readonly buffer KernBuf { float kern[]; };
+layout(binding = 3) writeonly buffer DstBuf { float dst[]; };
+layout(binding = 4) buffer CacheBuf { float cache[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint a_nb1; uint a_nb2;
+    uint x_nb0; uint x_nb1;
+    uint k_nb1;
+    uint d_nb1; uint d_nb2;
+    uint nc; uint n_cols; uint n_t; uint n_s; uint nr;
+    uint K; uint Kw;
+    uint cell_offs; uint slot_stride; uint seq_stride; uint chan_stride;
+} p;
+
+float segf(const uint idx, const uint seq, const uint chan) {
+    if (idx < p.n_cols) {
+        return a[seq * p.a_nb2 + chan * p.a_nb1 + idx];
+    }
+    const uint t = seq * p.n_t + (idx - p.n_cols);
+    return x[chan * p.x_nb0 + t * p.x_nb1];
+}
+
+void main() {
+    const uint i1 = gl_GlobalInvocationID.x;
+    const uint i2 = gl_WorkGroupID.y * TOKENS_PER_WG + gl_LocalInvocationID.y;
+    const uint i3 = gl_WorkGroupID.z;
+
+    if (MODE == 0) {
+        if (i1 >= p.nr || i2 >= p.n_t || i3 >= p.n_s) {
+            return;
+        }
+        float sum = 0.0f;
+        [[unroll]] for (uint k = 0; k < p.nc; ++k) {
+            sum += segf(i2 + k, i3, i1) * kern[i1 * p.k_nb1 + k];
+        }
+        dst[i3 * p.d_nb2 + i2 * p.d_nb1 + i1] = sum;
+    } else {
+        if (i1 >= p.nr || i2 >= p.Kw || i3 >= p.n_s) {
+            return;
+        }
+        const uint base = p.cell_offs + i3 * p.seq_stride + (p.K - 1 - i2) * p.slot_stride + i1 * p.chan_stride;
+        const uint src_base = p.n_t - (p.Kw - 1) + i2;
+        [[unroll]] for (uint j = 0; j < p.n_cols; ++j) {
+            cache[base + j] = segf(src_base + j, i3, i1);
+        }
+    }
+}

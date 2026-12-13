@@ -905,6 +905,16 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nc, ncs, nr, n_t, n_s;
 };
 
+struct vk_op_ssm_conv2seg_push_constants {
+    uint32_t a_nb1, a_nb2;
+    uint32_t x_nb0, x_nb1;
+    uint32_t k_nb1;
+    uint32_t d_nb1, d_nb2;
+    uint32_t nc, n_cols, n_t, n_s, nr;
+    uint32_t K, Kw;
+    uint32_t cell_offs, slot_stride, seq_stride, chan_stride;
+};
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;
