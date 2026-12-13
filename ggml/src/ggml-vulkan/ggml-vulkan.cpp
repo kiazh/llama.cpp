@@ -16509,7 +16509,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         ctx->compute_ctx.reset();
     }
 
-    if (false && vk_sampler_on && ctx->sampler_graph_done && ctx->sampler_pool && ctx->sampler_q > 1) {
+    if (vk_sampler_on && ctx->sampler_graph_done && ctx->sampler_pool && ctx->sampler_q > 1) {
         static long dbg_rb = 0;
         if (dbg_rb < 10) {
             fprintf(stderr, "[SMPL] readback attempt graphs=%u q=%u pairs=%d\n", ctx->sampler_graphs, ctx->sampler_q, (int) ctx->sampler_pair_cls.size());
