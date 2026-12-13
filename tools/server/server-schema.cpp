@@ -43,6 +43,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_hard_limits(-1, INT32_MAX)
         ->set_desc("Interval in seconds between SSE comment pings emitted while the stream stays silent, -1 disables pings"));
 
+    add((new field_num("speculative_n_max", params.speculative.draft.n_max))
+        ->set_hard_limits(0, 64)
+        ->set_desc("Per-request max draft tokens for speculative decoding (0 = use server default)"));
+
     add((new field_num("n_predict", params.n_predict))
         ->set_hard_limits(-1, INT32_MAX)
         ->add_alias("max_completion_tokens")
