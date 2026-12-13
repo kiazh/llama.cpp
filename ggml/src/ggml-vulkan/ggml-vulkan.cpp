@@ -14898,9 +14898,9 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
 static bool     vk_sampler_on = getenv("GGML_VK_PERF_SAMPLER") != nullptr;
 static uint32_t vk_sampler_stride = []{ const char * e = getenv("GGML_VK_PERF_SAMPLER_STRIDE"); return e ? (uint32_t) atoi(e) : 8u; }();
 static const uint32_t VK_SAMPLER_QCAP = 4096;
-static const uint32_t VK_SAMPLER_NCLS = 16;
+static const uint32_t VK_SAMPLER_NCLS = 18;
 static const char * const vk_sampler_cls_name[VK_SAMPLER_NCLS] = {
-    "MMV_ID", "MMV_ID_GLU", "MMV_DENSE", "MM_DENSE", "FA", "INDEXER", "NORM", "GLU", "CACHE", "COPY", "OTHER", "NONE", "UNARY_EW", "SSM", "TOPK", "MISC"
+    "MMV_ID", "MMV_ID_GLU", "MMV_DENSE", "MM_DENSE", "FA", "INDEXER", "NORM", "GLU", "CACHE", "COPY", "OTHER", "NONE", "UNARY_EW", "SSM", "TOPK", "MISC", "CACHE_FILL", "CACHE_OTHER"
 };
 static double   vk_sampler_cls_ns[VK_SAMPLER_NCLS] = {};
 static long     vk_sampler_cls_n[VK_SAMPLER_NCLS] = {};
@@ -14921,7 +14921,12 @@ static int ggml_vk_sampler_class(const ggml_tensor * node) {
         case GGML_OP_GROUP_NORM:
         case GGML_OP_L2_NORM:           return 6;
         case GGML_OP_GLU:               return 7;
-        case GGML_OP_CUSTOM:            return 8;
+        case GGML_OP_CUSTOM: {
+            const char * id = ggml_internal_op_id(node);
+            if (id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0) { return 16; }
+            if (id != nullptr && (strcmp(id, "ggml_internal_cache_assign") == 0 || strcmp(id, "ggml_internal_cache_book") == 0)) { return 17; }
+            return 8;
+        }
         case GGML_OP_UNARY:
         case GGML_OP_MUL:
         case GGML_OP_ADD:
