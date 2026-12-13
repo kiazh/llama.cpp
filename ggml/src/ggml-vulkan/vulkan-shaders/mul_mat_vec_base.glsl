@@ -38,6 +38,7 @@ layout (push_constant) uniform parameter
     uint broadcast2;
     uint broadcast3;
 #endif
+    float out_scale;
 } p;
 
 #ifdef MUL_MAT_ID
@@ -134,6 +135,9 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
                     temp[j][n] *= FLOAT_TYPE(data_fuse0[j]);
                 }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_OUT_SCALE) != 0) {
+                    temp[j][n] *= FLOAT_TYPE(p.out_scale);
+                }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
                     temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
@@ -196,6 +200,9 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
                     temp[j][n] *= FLOAT_TYPE(data_fuse0[j]);
                 }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_OUT_SCALE) != 0) {
+                    temp[j][n] *= FLOAT_TYPE(p.out_scale);
+                }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
                     temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
@@ -247,6 +254,9 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
 #else
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
                     tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse0[j]);
+                }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_OUT_SCALE) != 0) {
+                    tmpsh[j][n][0] *= FLOAT_TYPE(p.out_scale);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
                     tmpsh[j][n][0] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);

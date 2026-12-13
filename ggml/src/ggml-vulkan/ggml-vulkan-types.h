@@ -1237,6 +1237,7 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+#define MAT_VEC_FUSION_FLAGS_OUT_SCALE 0x80
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1496,6 +1497,8 @@ struct ggml_backend_vk_context {
         float ma_scale = 1.0f;
         bool scale_silu = false;
         bool ma_scale_on = false;
+        float mm_out_scale = 1.0f;
+        bool mm_out_scale_on = false;
     };
     std::unordered_map<uint64_t, std::vector<vk_fusion_decision>> fusion_decision_cache;
     // stage-0 replay probe snapshots (env GGML_VK_REPLAY_PROBE): first-seen node data ptrs + scratch handles per graph key
@@ -1600,6 +1603,8 @@ struct ggml_backend_vk_context {
     bool fused_scale_silu {};
     float fused_multi_add_scale = 1.0f;
     bool fused_multi_add_has_scale = false;
+    float fused_mm_out_scale = 1.0f;
+    bool fused_mm_out_scale_on = false;
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

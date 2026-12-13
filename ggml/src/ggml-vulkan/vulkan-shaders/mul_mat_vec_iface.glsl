@@ -9,6 +9,8 @@
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+// scalar scale applied to the dot result before BIAS0 (push constant out_scale)
+#define MAT_VEC_FUSION_FLAGS_OUT_SCALE 0x80
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)
