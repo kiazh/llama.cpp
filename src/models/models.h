@@ -3206,6 +3206,26 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        // QSA prefill: per-token row gathers [n_sel, n_tokens] plus a small mask [n_sel, 1, 1, n_tokens]
+        ggml_tensor * build_qsa_sel_rows(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il,
+                    ggml_tensor ** out_mask);
+
+        // QSA attention over per-token gathered rows (kv_rows FA), prefill only
+        ggml_tensor * build_attn_qsa_rows(
+        llm_graph_input_attn_kv * inp,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                    ggml_tensor * kv_rows,
+                    ggml_tensor * rows_mask,
+                          float   kq_scale,
+                            int   il);
+
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
