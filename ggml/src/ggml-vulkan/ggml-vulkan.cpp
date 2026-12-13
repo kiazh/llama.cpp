@@ -3951,8 +3951,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_gate_x4, "quantize_q8_1_gate_x4", quantize_q8_1_gate_x4_subgroup_len, quantize_q8_1_gate_x4_subgroup_data, "main", 3, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
     } else {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_gate_x4, "quantize_q8_1_gate_x4", quantize_q8_1_gate_x4_len, quantize_q8_1_gate_x4_data, "main", 3, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
     }
 
     for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
@@ -7637,6 +7639,26 @@ void ggml_vk_quantize_q8_1(ggml_backend_vk_context * ctx, vk_context& subctx, co
     ggml_vk_sync_buffers(ctx, subctx);
 }
 
+// quantize x * sigmoid(gate) to Q8_1 (wo-prologue fold): in/gate share the flat layout of the mul output
+static void ggml_vk_quantize_q8_1_gate(ggml_backend_vk_context * ctx, vk_context& subctx, const vk_subbuffer & in,
+                                       const vk_subbuffer & gate, const vk_subbuffer & out, uint32_t ne) {
+    vk_pipeline pipeline = ctx->device->pipeline_quantize_q8_1_gate_x4;
+    GGML_ASSERT(pipeline != nullptr);
+
+    const uint32_t num_blocks = CEIL_DIV(ne, pipeline->wg_denoms[0]);
+    const uint64_t max_elements = std::min<uint64_t>(uint64_t{ctx->device->properties.limits.maxComputeWorkGroupCount[0]} * pipeline->wg_denoms[0], std::numeric_limits<uint32_t>::max());
+    const uint32_t elements = std::min(ne, static_cast<uint32_t>(max_elements));
+
+    const vk_quantize_q8_1_push_constants pc = {
+        ne,
+        num_blocks,
+    };
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { in, out, gate }, pc, { elements, 1, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+}
+
 static vk_pipeline ggml_vk_get_64b_indexing_pipeline(ggml_backend_vk_context * ctx, vk_pipeline &pipeline) {
     GGML_UNUSED(ctx);
 #if defined(VK_EXT_shader_64bit_indexing)
@@ -8325,6 +8347,40 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     if (y_non_contig || quantize_y) {
         ctx->prealloc_y_need_sync = true;
     }
+}
+
+// [SIGMOID, MUL, MUL_MAT]: fold the gate multiply into the MMVQ activation quantize.
+// Pre-quantizes x*sigmoid(gate) into prealloc_y, then runs the vec matmul (its quantize
+// cache check sees the standard Q8_1 pipeline + mul tensor and skips re-quantizing).
+static void ggml_vk_wo_gate(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * sig  = cgraph->nodes[node_idx];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * gate = sig->src[0];
+    const ggml_tensor * x    = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+
+    const uint32_t y_ne = (uint32_t) ggml_nelements(mul);
+    const uint64_t y_sz = ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
+    GGML_ASSERT(y_sz <= ctx->device->properties.limits.maxStorageBufferRange);
+    if (ctx->prealloc_size_y < y_sz) {
+        ctx->prealloc_size_y = y_sz;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    if (ctx->prealloc_y_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    const vk_subbuffer d_Y = { ctx->prealloc_y, 0, ctx->prealloc_y->size };
+    ggml_vk_quantize_q8_1_gate(ctx, subctx, ggml_vk_tensor_subbuffer(ctx, x), ggml_vk_tensor_subbuffer(ctx, gate), d_Y, y_ne);
+
+    ctx->prealloc_y_last_pipeline_used = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1).get();
+    ctx->prealloc_y_last_tensor_used = mul;
+    ctx->prealloc_y_last_k_padded = false;
+
+    // the matmul dispatch reads num_additional for its own epilogue; hide ours
+    const uint32_t saved_additional = ctx->num_additional_fused_ops;
+    ctx->num_additional_fused_ops = 0;
+    ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx + 2);
+    ctx->num_additional_fused_ops = saved_additional;
 }
 
 static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -15452,6 +15508,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_UNARY:
+        if (ctx->fused_wo_gate_on) {
+            ggml_vk_wo_gate(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
             break;
@@ -16798,6 +16858,52 @@ static bool ggml_vk_can_fuse_sum_rows_gate(ggml_backend_vk_context * ctx, const 
     if ((mul->src[0] != sgn && mul->src[1] != sgn) || mul_a != mag ||
         ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mul ||
         get_misalign_bytes(ctx, sumr->src[0]) != 0 || get_misalign_bytes(ctx, sig) != 0) {
+        return false;
+    }
+    return true;
+}
+
+// [SIGMOID, MUL, MUL_MAT]: fold the wo gate multiply into the MMVQ activation quantize.
+static bool ggml_vk_can_fuse_wo_gate(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    static const bool disable = getenv("GGML_VK_WO_GATE_DISABLE") != nullptr;
+    if (disable) {
+        return false;
+    }
+    if (!ggml_vk_can_fuse(ctx, cgraph, node_idx, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_MUL_MAT })) {
+        return false;
+    }
+    const ggml_tensor * sig = cgraph->nodes[node_idx];
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * mm  = cgraph->nodes[node_idx + 2];
+
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    if ((mul->src[0] != sig && mul->src[1] != sig) || x == nullptr || mm->src[1] != mul ||
+        mm->src[2] != nullptr) {
+        return false;
+    }
+    const ggml_tensor * gate = sig->src[0];
+    if (gate == nullptr || gate->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+        mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate, x) ||
+        !ggml_is_contiguous(gate) || !ggml_is_contiguous(x) || !ggml_is_contiguous(mul) ||
+        get_misalign_bytes(ctx, gate) != 0 || get_misalign_bytes(ctx, x) != 0) {
+        return false;
+    }
+    // the matmul must take the vec + quantize_y path (mirrors ggml_vk_mul_mat dispatch)
+    const ggml_tensor * src0 = mm->src[0];
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(mul) ||
+        !(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 ||
+          src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type)) ||
+        mm->ne[1] < 1 || mm->ne[1] > ggml_vk_mul_mat_vec_max_cols(ctx->device) ||
+        mul->ne[2] * mul->ne[3] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1) {
+        return false;
+    }
+    if (!ctx->device->integer_dot_signed || (mul->ne[0] * mul->ne[1]) % 4 != 0 ||
+        !ggml_vk_src1_prec_allows_q8(mm) ||
+        !ggml_vk_should_use_mmvq(ctx->device, (uint32_t) src0->ne[1], (uint32_t) mul->ne[1], (uint32_t) mul->ne[0], src0->type) ||
+        ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, GGML_TYPE_Q8_1, (uint32_t) mul->ne[1], (uint32_t) mm->ne[0], (uint32_t) src0->ne[0]) == nullptr) {
         return false;
     }
     return true;
@@ -19011,6 +19117,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->fused_sr_gate_scale = dec.sr_gate_scale;
             ctx->fused_sr_gate_clamp_min = dec.sr_gate_clamp_min;
             ctx->fused_sr_gate_on = dec.sr_gate_on;
+            ctx->fused_wo_gate_on = dec.wo_gate;
             fusion_string = dec.fusion_string;
             vk_fusion_cached = true;
         }
@@ -19028,6 +19135,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_sr_gate_on = false;
         ctx->fused_sr_gate_scale = 1.0f;
         ctx->fused_sr_gate_clamp_min = 0.0f;
+        ctx->fused_wo_gate_on = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         if (!ctx->device->disable_fusion) {
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
@@ -19176,6 +19284,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // they are overwritten, and one workgroup per row. So close enough.
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (ggml_vk_can_fuse_wo_gate(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_wo_gate_on = true;
+                fusion_string = "WO_GATE";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
+                op_srcs_fused_elementwise[2] = false;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 1;
                 switch (ggml_get_unary_op(cgraph->nodes[i])) {
@@ -19360,6 +19475,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             dec.sr_gate_scale = ctx->fused_sr_gate_scale;
             dec.sr_gate_clamp_min = ctx->fused_sr_gate_clamp_min;
             dec.sr_gate_on = ctx->fused_sr_gate_on;
+            dec.wo_gate = ctx->fused_wo_gate_on;
             dec.glu = ctx->fused_mul_mat_id_glu;
             dec.rms_mode = (int) ctx->fused_rms_norm_mode;
         }
@@ -19647,6 +19763,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(sum_rows_gate_pattern)) {
             continue;
         }
+        if (keep_pattern({ GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_MUL_MAT })) {
+            continue;
+        }
         if (keep_pattern(rms_norm_mul_add_mul_pattern)) {
             continue;
         }
@@ -19722,6 +19841,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 in_qsa_pattern(j) ||
                 match_pattern(rms_norm_gated_pattern, j) ||
                 match_pattern(sum_rows_gate_pattern, j) ||
+                match_pattern({ GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_MUL_MAT }, j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||

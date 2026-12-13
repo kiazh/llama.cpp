@@ -908,6 +908,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    vk_pipeline pipeline_quantize_q8_1_gate_x4;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
@@ -1511,6 +1512,7 @@ struct ggml_backend_vk_context {
         float sr_gate_scale = 1.0f;
         float sr_gate_clamp_min = 0.0f;
         bool sr_gate_on = false;
+        bool wo_gate = false;
     };
     std::unordered_map<uint64_t, std::vector<vk_fusion_decision>> fusion_decision_cache;
     // stage-0 replay probe snapshots (env GGML_VK_REPLAY_PROBE): first-seen node data ptrs + scratch handles per graph key
@@ -1620,6 +1622,7 @@ struct ggml_backend_vk_context {
     float fused_sr_gate_scale = 1.0f;
     float fused_sr_gate_clamp_min = 0.0f;
     bool fused_sr_gate_on = false;
+    bool fused_wo_gate_on = false;
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
