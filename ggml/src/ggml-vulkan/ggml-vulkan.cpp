@@ -8253,11 +8253,16 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     vk_subbuffer d_F0 = d_D;
     if (ctx->num_additional_fused_ops > 0) {
-        const ggml_tensor * add = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
+        const ggml_tensor * node1 = cgraph->nodes[node_idx + 1];
+        if (node1->op == GGML_OP_MUL) {
+            d_F0 = ggml_vk_tensor_subbuffer(ctx, node1->src[1]);
+            fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE0;
+        } else {
+            const ggml_tensor * bias = node1->src[0] == dst ? node1->src[1] : node1->src[0];
 
-        d_F0 = ggml_vk_tensor_subbuffer(ctx, bias);
-        fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
+            d_F0 = ggml_vk_tensor_subbuffer(ctx, bias);
+            fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
+        }
     }
 
     vk_subbuffer d_F1 = d_D;
@@ -8270,7 +8275,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
 
     // fold weight scale (src[2]) via the F0 slot, free since scaled matmuls don't fuse
-    if (ggml_vk_mat_vec_folds_weight_scale(dst->src[2], swap_inputs)) {
+    if ((fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) == 0 && ggml_vk_mat_vec_folds_weight_scale(dst->src[2], swap_inputs)) {
         d_F0 = ggml_vk_tensor_subbuffer(ctx, dst->src[2]);
         fusion_flags |= MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE;
         if (ggml_nelements(dst->src[2]) > 1) {
@@ -17493,6 +17498,21 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
     return true;
 }
 
+static bool ggml_vk_can_fuse_mul_mat_mul_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_vk_can_fuse(ctx, cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_MUL, GGML_OP_ADD })) {
+        return false;
+    }
+    const ggml_tensor * mm   = cgraph->nodes[node_idx];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * gate = mul->src[1];
+    if (gate == nullptr || mul->src[0] != mm || gate->ne[0] != 1 || gate->nb[1] != sizeof(float) ||
+        gate->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || mm->src[2] != nullptr ||
+        !ggml_are_same_shape(mm, mul)) {
+        return false;
+    }
+    return true;
+}
+
 uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ctx->fused_multi_add_has_scale = false;
     ctx->fused_multi_add_scale = 1.0f;
@@ -18716,6 +18736,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+            } else if (ggml_vk_can_fuse_mul_mat_mul_add(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 2;
+                fusion_string = "MUL_MAT_MUL_ADD";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = true;
+                op_srcs_fused_elementwise[2] = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ADD_ADD";
