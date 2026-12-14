@@ -3734,7 +3734,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_TQ2_0], "mul_mat_vec_id_tq2_0_f32",     arr_dmmv_id_tq2_0_f32_f32_len[reduc16],   arr_dmmv_id_tq2_0_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_S],   "mul_mat_vec_id_iq1_s_f32",   arr_dmmv_id_iq1_s_f32_f32_len[reduc16],   arr_dmmv_id_iq1_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
         if (w == DMMV_WG_SIZE_SUBGROUP) {
-            ggml_vk_create_pipeline(device, device->pipeline_internal_cache_assign, "internal_cache_assign", internal_cache_assign_len, internal_cache_assign_data, "main", 8, sizeof(vk_cache_assign_push_constants), {1, 1, 1}, {256}, 1);
+            ggml_vk_create_pipeline(device, device->pipeline_internal_cache_assign, "internal_cache_assign", internal_cache_assign_len, internal_cache_assign_data, "main", 9, sizeof(vk_cache_assign_push_constants), {1, 1, 1}, {256}, 1);
             ggml_vk_create_pipeline(device, device->pipeline_internal_cache_book, "internal_cache_book", internal_cache_book_len, internal_cache_book_data, "main", 5, sizeof(vk_cache_book_push_constants), {1, 1, 1}, {256}, 1);
             ggml_vk_create_pipeline(device, device->pipeline_internal_cache_fill, "internal_cache_fill", internal_cache_fill_len, internal_cache_fill_data, "main", 3, sizeof(vk_cache_fill_push_constants), {1, 1, 1}, {256}, 1);
         }
@@ -9661,8 +9661,10 @@ static int64_t vk_cache_n_log(const ggml_tensor * op, const ggml_tensor * lru) {
 
 static bool vk_internal_cache_assign_supported(const ggml_tensor * op, const vk_device & device) {
     const ggml_tensor * ids = op->src[0];
-    if (ids == nullptr || op->src[1] == nullptr ||
-        !vk_cache_state_supported(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], device)) {
+    const ggml_tensor * pinned = op->src[7];
+    if (ids == nullptr || op->src[1] == nullptr || pinned == nullptr ||
+        !vk_cache_state_supported(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6], device) ||
+        pinned->type != GGML_TYPE_I32 || !ggml_is_contiguous(pinned) || !ggml_are_same_shape(pinned, op->src[3])) {
         return false;
     }
     const int64_t n_ids    = ggml_nelements(ids);
@@ -9706,7 +9708,7 @@ static void ggml_vk_internal_cache_assign(ggml_backend_vk_context * ctx, vk_cont
     vk_pipeline         pipeline = ctx->device->pipeline_internal_cache_assign;
 
     GGML_ASSERT(pipeline != nullptr);
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 8);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 9);
 
 
     const vk_cache_assign_push_constants pc = {
@@ -9730,6 +9732,7 @@ static void ggml_vk_internal_cache_assign(ggml_backend_vk_context * ctx, vk_cont
             ggml_vk_tensor_subbuffer(ctx, dst->src[5]),
             ggml_vk_tensor_subbuffer(ctx, decay),
             ggml_vk_tensor_subbuffer(ctx, dst),
+            ggml_vk_tensor_subbuffer(ctx, dst->src[7]),
         },
         pc, {1, 1, 1});
 }

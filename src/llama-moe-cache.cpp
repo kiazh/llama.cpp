@@ -1031,6 +1031,7 @@ struct llama_moe_cache::impl {
         size_t n_scalar = 0; // per-tensor scales of all layers
         size_t host_bytes = 0;
         int32_t n_slots = 0;
+        int32_t n_pinned = 0;
         moe_cache_lru lru;
 
         // the state of the cache on the device, for the lookups within the graph (see build_lookup and ggml_internal_cache_assign)
@@ -1045,6 +1046,7 @@ struct llama_moe_cache::impl {
             ggml_tensor * last_use = nullptr; // I64 [n_expert, n_layer]
             ggml_tensor * clock    = nullptr; // I64 [n_layer + 2] then the hits and the misses
             ggml_tensor * decay    = nullptr; // F32 moe_cache_lru::device_tables
+            ggml_tensor * pinned   = nullptr; // I32 [n_expert, n_layer], 1 if the expert is pinned
             bool    ok         = false; // the device looks up and fills the cache within the graph
             bool    host_newer = true;  // the host changed the cache since the last upload
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
@@ -1267,6 +1269,13 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            for (int32_t il : g.layers) {
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    if (!g.lru.pinned.empty() && g.lru.pinned[g.lru.make_key(il, e)]) {
+                        g.n_pinned++;
+                    }
+                }
+            }
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
@@ -1414,6 +1423,9 @@ struct llama_moe_cache::impl {
                         g.lru.slot_map[il] = slots;
                     }
                 }
+                if (!g.lru.pinned.empty() && !g.lru.pin_applied) {
+                    g.lru.apply_pins();
+                }
             }
         }
 
@@ -1426,15 +1438,16 @@ struct llama_moe_cache::impl {
             const int64_t n_expert = g.ref[0]->ne[2];
             const int64_t n_layer  = layers.size();
             const int64_t n_log    = max_in_graph*n_expert_used; // selected experts of a lookup
-            ggml_context * ctx = (g.dev.ctx = init_ctx(6)).get();
+            ggml_context * ctx = (g.dev.ctx = init_ctx(7)).get();
             g.dev.map      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_layer);
             g.dev.lru      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*g.n_slots + 2*moe_cache_lru::n_class + 4 + 2*n_log);
             g.dev.crf      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_layer);
             g.dev.last_use = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_expert, n_layer);
             g.dev.clock    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_layer + 2);
             g.dev.decay    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, moe_cache_lru::n_decay + moe_cache_lru::n_class);
+            g.dev.pinned   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_layer);
             for (const auto & [t, name] : { std::pair { g.dev.map, "map" }, { g.dev.lru, "lru" }, { g.dev.crf, "crf" },
-                    { g.dev.last_use, "last_use" }, { g.dev.clock, "clock" }, { g.dev.decay, "decay" } }) {
+                    { g.dev.last_use, "last_use" }, { g.dev.clock, "clock" }, { g.dev.decay, "decay" }, { g.dev.pinned, "pinned" } }) {
                 ggml_format_name(t, "moe_cache.%zu.%s", ig, name);
             }
             if (!supports_in_graph(g)) {
@@ -1451,6 +1464,13 @@ struct llama_moe_cache::impl {
                 d.buf_size += ggml_backend_buffer_get_size(g.dev.buf.get());
                 const std::vector<float> tables = moe_cache_lru::device_tables();
                 ggml_backend_tensor_set(g.dev.decay, tables.data(), 0, ggml_nbytes(g.dev.decay));
+                std::vector<int32_t> pin_mask((size_t) n_expert*n_layer, 0);
+                if (!g.lru.pinned.empty()) {
+                    for (size_t i = 0; i < pin_mask.size(); ++i) {
+                        pin_mask[i] = g.lru.pinned[i] ? 1 : 0;
+                    }
+                }
+                ggml_backend_tensor_set(g.dev.pinned, pin_mask.data(), 0, ggml_nbytes(g.dev.pinned));
             }
             ggml_backend_buffer_set_usage(g.dev.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             LLAMA_LOG_INFO("%s: %zu layers: ubatches of up to %d tokens look up and fill the cache within the graph\n", __func__, g.layers.size(), (int) max_in_graph);
@@ -1609,8 +1629,8 @@ struct llama_moe_cache::impl {
     // the slot of each selected expert, the expert to copy to that slot (-1 if it is cached),
     // the slots of the cached experts (-1 for the others) and the slots of the copied experts (-1 for the others)
     ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids) const {
-        ggml_tensor * args[] = { ids, g.dev.map, g.dev.lru, g.dev.crf, g.dev.last_use, g.dev.clock, g.dev.decay };
-        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), 4, 1, 1, args, 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
+        ggml_tensor * args[] = { ids, g.dev.map, g.dev.lru, g.dev.crf, g.dev.last_use, g.dev.clock, g.dev.decay, g.dev.pinned };
+        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), 4, 1, 1, args, 8, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = g.n_slots;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = moe_cache_lru::n_class;
@@ -1795,7 +1815,7 @@ struct llama_moe_cache::impl {
         const group & grp = groups[ig];
         const int64_t n_tokens = g.ubatch.n_tokens;
         return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
-            std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots;
+            std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) + grp.n_pinned <= grp.n_slots;
     }
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
