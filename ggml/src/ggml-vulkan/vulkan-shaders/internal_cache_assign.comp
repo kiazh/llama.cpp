@@ -14,7 +14,6 @@ layout (binding = 4) buffer LASTUSE {int64_t data_last_use[];};
 layout (binding = 5) buffer CLOCK {int64_t data_clock[];};
 layout (binding = 6) readonly buffer DECAY {float data_decay[];};
 layout (binding = 7) buffer DST {int data_dst[];};
-layout (binding = 8) readonly buffer PINNED {int data_pinned[];};
 
 layout (push_constant) uniform PC {
     uint il;
@@ -94,7 +93,7 @@ int victim(int il) {
         int s = data_lru[head_off + c];
         while (s >= 0) {
             const int key = key_of(s);
-            if (key < 0 || ((key / int(p.n_expert) != il || s_slot[key % int(p.n_expert)] == -2) && data_pinned[key] == 0)) {
+            if (key < 0 || key / int(p.n_expert) != il || s_slot[key % int(p.n_expert)] == -2) {
                 break;
             }
             s = data_lru[next_off + s];

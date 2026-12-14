@@ -73,7 +73,6 @@ struct cache_state {
     int64_t     * last_use; // [n_expert, n_layer]
     int64_t     * clock;    // [n_layer + 2]
     const float * decay;    // [n_decay + n_class]
-    const int32_t * pinned; // [n_expert, n_layer], NULL if none
     int32_t       n_expert;
     int32_t       n_layer;
     int32_t       n_slots;
@@ -106,7 +105,6 @@ static cache_state cache_state_init(
     st.last_use = (int64_t *) last_use->data;
     st.clock    = (int64_t *) clock->data;
     st.decay    = (const float *) decay->data;
-    st.pinned   = op->src[7] != nullptr ? (const int32_t *) op->src[7]->data : nullptr;
     return st;
 }
 
@@ -122,11 +120,9 @@ static bool cache_state_supported(
     const int64_t n_slots = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
     const int64_t n_class = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
 
-    const ggml_tensor * pinned = op->src[7];
     return lru->type == GGML_TYPE_I32 && crf->type == GGML_TYPE_F32 && decay->type == GGML_TYPE_F32 &&
         last_use->type == GGML_TYPE_I64 && clock->type == GGML_TYPE_I64 &&
         (map == nullptr || (map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && ggml_are_same_shape(map, crf))) &&
-        (pinned == nullptr || (pinned->type == GGML_TYPE_I32 && ggml_is_contiguous(pinned) && ggml_are_same_shape(pinned, crf))) &&
         ggml_are_same_shape(crf, last_use) && clock->ne[0] == crf->ne[1] + 2 && ggml_nelements(crf) <= INT32_MAX &&
         il >= 0 && il < crf->ne[1] && n_slots > 0 && n_slots <= INT32_MAX/8 && n_class > 0 && n_class <= WARP_SIZE && decay->ne[0] >= n_class &&
         ggml_nelements(lru) >= 4*n_slots + 2*n_class + 4;
@@ -182,8 +178,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
     if (lane < st.n_class) {
         for (s = st.head[lane]; s >= 0; s = st.next[s]) {
             const int32_t key = st.key_of[s];
-            if (key < 0 || ((key / st.n_expert != il || s_slot[key % st.n_expert] == -2) &&
-                    (st.pinned == nullptr || st.pinned[key] == 0))) {
+            if (key < 0 || key / st.n_expert != il || s_slot[key % st.n_expert] == -2) {
                 break;
             }
         }
@@ -386,8 +381,7 @@ static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
 
 static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
     const ggml_tensor * ids = op->src[0];
-    if (ids == nullptr || op->src[1] == nullptr || op->src[7] == nullptr ||
-        !cache_state_supported(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6])) {
+    if (ids == nullptr || op->src[1] == nullptr || !cache_state_supported(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6])) {
         return false;
     }
     const cache_state st    = cache_state_init(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6]);

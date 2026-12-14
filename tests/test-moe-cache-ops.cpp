@@ -411,7 +411,6 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         ggml_tensor * crf      = nullptr;
         ggml_tensor * last_use = nullptr;
         ggml_tensor * clock    = nullptr;
-        ggml_tensor * pinned   = nullptr;
         ggml_tensor * lru_last = nullptr; // result of the last book op
         ggml_tensor * crf_read = nullptr;
         std::vector<ggml_tensor *> banks;
@@ -427,7 +426,6 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         c.crf      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_layer);
         c.last_use = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_expert, n_layer);
         c.clock    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_layer + 2);
-        c.pinned   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_layer);
         c.lru_last = c.lru;
         for (int b = 0; b < n_banks; b++) {
             c.banks.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_per_row, n_slots));
@@ -462,8 +460,8 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         rd.ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
 
         // the assign takes the lists from the last book op of the cache, so the two are computed in order
-        ggml_tensor * args[] = { rd.ids, c.map, c.lru_last, c.crf, c.last_use, c.clock, decay, c.pinned };
-        rd.slots = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, 4, 1, 1, args, 8, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
+        ggml_tensor * args[] = { rd.ids, c.map, c.lru_last, c.crf, c.last_use, c.clock, decay };
+        rd.slots = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, 4, 1, 1, args, 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
         rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
         rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
         rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
@@ -533,7 +531,6 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         set_tensor(c.crf,      c.ref.crf);
         set_tensor(c.last_use, c.ref.last_use);
         set_tensor(c.clock,    c.ref.clock);
-        set_tensor(c.pinned,   std::vector<int32_t>(n_expert*n_layer, 0));
         for (int b = 0; b < n_banks; b++) {
             set_tensor(c.banks[b], c.ref_banks[b]);
         }
