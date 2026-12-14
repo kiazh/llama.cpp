@@ -166,6 +166,12 @@ static const llm_fused_op_probe llm_fused_op_lightning_indexer_cells_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
+    /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
+    /*.name             =*/ "direct depthwise conv",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -324,6 +330,10 @@ llama_context::llama_context(
     // only the k-pool indexer models score pooled keys, skip the probe for the others
     cparams.fused_indexer_cells = true;
     cparams.auto_fic            = hparams.indexer_top_k > 0;
+
+    // only the PLE conv uses it, skip the probe for the other models
+    cparams.fused_conv_2d_dw = true;
+    cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
 
     {
         const char * LLAMA_FUSED_INDEXER_DISABLE = getenv("LLAMA_FUSED_INDEXER_DISABLE");
@@ -749,6 +759,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused pooled indexer support:\n", func);
         resolve(llm_fused_op_lightning_indexer_cells_probe, cparams.fused_indexer_cells);
         cparams.auto_fic = false;
+    }
+
+    if (cparams.auto_fcdw) {
+        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
+        cparams.auto_fcdw = false;
     }
 }
 
