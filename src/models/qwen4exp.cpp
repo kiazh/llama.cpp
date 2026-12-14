@@ -1194,9 +1194,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    // prefill: gather the selected rows per token instead of scanning the dense mask
-    static const bool qsa_rows_env = getenv("GGML_QSA_KVROWS_PREFILL") != nullptr;
-    const bool qsa_rows = qsa && qsa_rows_env && cparams.flash_attn && n_tokens > 32;
+    // gather the selected rows per token instead of scanning the dense mask
+    // kv_rows needs a single KV stream; prefill and decode/draft token counts are gated separately
+    static const bool qsa_rows_prefill_env = getenv("GGML_QSA_KVROWS_PREFILL") != nullptr;
+    static const bool qsa_rows_decode_env  = getenv("GGML_QSA_KVROWS_DECODE")  != nullptr;
+    const bool qsa_rows = qsa && cparams.flash_attn && mctx_hyb->get_n_stream() == 1 &&
+                          (n_tokens > 32 ? qsa_rows_prefill_env : qsa_rows_decode_env);
 
     ggml_tensor * sel       = nullptr;
     ggml_tensor * kv_rows   = nullptr;
