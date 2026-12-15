@@ -1649,6 +1649,42 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     std::fill(hparams.n_expert_used_train_arr.begin(), hparams.n_expert_used_train_arr.end(), 0);
     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr,       hparams.n_layer_all, false);
     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_train_arr, hparams.n_layer_all, false, false);
+    // experimental: per-layer top-r override, e.g. LLAMA_MOE_TOP_R="0-19:7,20-40:8" (ranges inclusive)
+    if (hparams.n_expert > 0) {
+        const char * moe_top_r = getenv("LLAMA_MOE_TOP_R");
+        if (moe_top_r && *moe_top_r) {
+            std::string spec(moe_top_r);
+            size_t pos = 0;
+            while (pos < spec.size()) {
+                size_t comma = spec.find(',', pos);
+                if (comma == std::string::npos) comma = spec.size();
+                std::string item = spec.substr(pos, comma - pos);
+                pos = comma + 1;
+                if (item.empty()) continue;
+                size_t dash  = item.find('-');
+                size_t colon = item.find(':');
+                if (colon == std::string::npos) {
+                    LLAMA_LOG_WARN("%s: ignoring LLAMA_MOE_TOP_R item '%s' (expected a-b:r)\n", __func__, item.c_str());
+                    continue;
+                }
+                uint32_t first = 0, last = 0, r = (uint32_t) std::atoi(item.c_str() + colon + 1);
+                if (dash != std::string::npos && dash < colon) {
+                    first = (uint32_t) std::atoi(item.substr(0, dash).c_str());
+                    last  = (uint32_t) std::atoi(item.substr(dash + 1, colon - dash - 1).c_str());
+                } else {
+                    first = last = (uint32_t) std::atoi(item.substr(0, colon).c_str());
+                }
+                if (r >= 1 && r <= hparams.n_expert && last < hparams.n_layer_all && first <= last) {
+                    for (uint32_t il = first; il <= last; ++il) {
+                        hparams.n_expert_used_arr[il] = r;
+                    }
+                } else {
+                    LLAMA_LOG_WARN("%s: ignoring LLAMA_MOE_TOP_R item '%s'\n", __func__, item.c_str());
+                }
+            }
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_TOP_R per-layer top-r override active\n", __func__);
+        }
+    }
     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_USED_COUNT, hparams.n_group_used,    false);
 
