@@ -3599,6 +3599,19 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     // no output file for --dry-run
     if (!params->dry_run) { new_ofstream(0); }
 
+    // Write in chunks below 4 GiB: on Windows, UCRT's fwrite() loops forever when the
+    // byte count is an exact multiple of 4 GiB (WriteFile's count parameter is 32-bit).
+    auto write_chunked = [&](const void * data, size_t size) {
+        static constexpr size_t max_write_chunk = 1024ull*1024*1024;
+        const char * p = (const char *) data;
+        while (size > 0) {
+            const size_t n = std::min(size, max_write_chunk);
+            fout.write(p, n);
+            p += n;
+            size -= n;
+        }
+    };
+
     // main loop: iterate over all weights
     for (size_t i = 0; i < tensors.size(); ++i) {
         if (params->abort_callback && params->abort_callback(params->abort_callback_data)) { throw std::runtime_error("interrupted"); }
@@ -3656,7 +3669,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
                 for (size_t offs = 0; offs < tensor_size; offs += slab_size) {
                     const size_t size = std::min(slab_size, tensor_size - offs);
-                    fout.write((const char *) load_range(offs, size), size);
+                    write_chunked(load_range(offs, size), size);
                 }
             } else {
                 const float * imatrix = nullptr;
@@ -3739,7 +3752,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
                     const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use);
 
-                    fout.write((const char *) work.data(), size_cur);
+                    write_chunked(work.data(), size_cur);
                     new_size += size_cur;
                 }
                 LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);
