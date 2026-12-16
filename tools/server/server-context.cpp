@@ -3557,6 +3557,7 @@ private:
     // server-loop phase timers (env GGML_SRV_TIMING=1)
     static inline bool   srv_timing_on = getenv("GGML_SRV_TIMING") != nullptr;
     static inline double srv_tm_tgt_process_us = 0, srv_tm_tgt_sync_us = 0, srv_tm_ckpt_us = 0, srv_tm_accept_us = 0;
+    static inline double srv_tm_acc_clone_us = 0, srv_tm_acc_sample_us = 0, srv_tm_acc_tail_us = 0;
     static inline long   srv_tm_steps = 0;
     static inline int    srv_gap_ms = getenv("GGML_SRV_GAP_MS") ? atoi(getenv("GGML_SRV_GAP_MS")) : 0;
 
@@ -4735,6 +4736,7 @@ private:
                     fprintf(stderr, "[SRV-TIMING] steps=%ld tgt_process=%.2fms tgt_sync=%.2fms ckpt=%.2fms accept=%.2fms per step\n",
                             srv_tm_steps, srv_tm_tgt_process_us / n / 1000.0, srv_tm_tgt_sync_us / n / 1000.0,
                             srv_tm_ckpt_us / n / 1000.0, srv_tm_accept_us / n / 1000.0);
+                    fprintf(stderr, "[SRV-TIMING-ACC] clone=%.2fms sample=%.2fms tail=%.2fms per step\n", srv_tm_acc_clone_us / n / 1000.0, srv_tm_acc_sample_us / n / 1000.0, srv_tm_acc_tail_us / n / 1000.0);
                     fflush(stderr);
                 }
             }
@@ -4965,6 +4967,7 @@ private:
                 return;
             }
 
+            int64_t _t_tail0 = 0;
             srv_guard srv_g_accept(srv_timing_on ? &srv_tm_accept_us : nullptr, srv_timing_on);
 
             // save the original draft size
@@ -4977,10 +4980,14 @@ private:
 
             // verify and try to accept the draft
             {
+                const int64_t _t_clone0 = srv_timing_on ? ggml_time_us() : 0;
+                int64_t _t_tail0 = 0;
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                if (srv_timing_on) { srv_tm_acc_clone_us += (double) (ggml_time_us() - _t_clone0); }
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+                const int64_t _t_samp0 = srv_timing_on ? ggml_time_us() : 0;
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
                 // drafters that fill no distribution fall back here
@@ -4999,6 +5006,9 @@ private:
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
+
+                if (srv_timing_on) { srv_tm_acc_sample_us += (double) (ggml_time_us() - _t_samp0); }
+                _t_tail0 = srv_timing_on ? ggml_time_us() : 0;
 
                 GGML_ASSERT(accepted.size() >= 1);
 
@@ -5034,6 +5044,7 @@ private:
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        if (srv_timing_on && _t_tail0 > 0) { srv_tm_acc_tail_us += (double) (ggml_time_us() - _t_tail0); _t_tail0 = 0; }
 
                         return;
                     }
@@ -5103,6 +5114,8 @@ private:
             }
 
             slot.print_timings_tg();
+
+            if (srv_timing_on && _t_tail0 > 0) { srv_tm_acc_tail_us += (double) (ggml_time_us() - _t_tail0); _t_tail0 = 0; }
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
