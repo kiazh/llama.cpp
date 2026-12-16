@@ -4142,20 +4142,23 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
         *n_token_count_out = n_token_count;
     }
 
-    // restore the context state
+    // restore the context state: read the payload once into memory, then let llama_io_read_host batch all tensor writes
+    const size_t state_offset = file.tell();
+    size_t nread = 0;
     {
-        const size_t state_size = file.size() - file.tell();
-        llama_io_read_file io(&file);
-        const size_t nread = state_seq_read_data(io, seq_id, 0);
+        const size_t remaining = file.size() - state_offset;
+        std::unique_ptr<uint8_t[]> state_data(new uint8_t[remaining]);
+        file.read_raw(state_data.get(), remaining);
+        llama_io_read_host io(state_data.get(), remaining);
+        nread = state_seq_read_data(io, seq_id, 0);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
         }
-        GGML_ASSERT(nread <= state_size);
-        GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
+        GGML_ASSERT(nread <= remaining);
     }
 
-    return file.tell();
+    return state_offset + nread;
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
