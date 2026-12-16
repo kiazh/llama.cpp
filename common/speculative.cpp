@@ -1016,6 +1016,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // host phase timers (env GGML_SPEC_TIMING=1): accumulate wall time in draft()/process() sub-phases
     bool   spec_timing = getenv("GGML_SPEC_TIMING") != nullptr;
+
+    // verifier carry-over seeding (env GGML_SPEC_CARRY=1, SoloSpec-style): the target's
+    // argmax prediction per position, captured in process(), seeds draft block positions
+    // instead of the mask token. Per seq: (absolute position, predicted token), recent tail.
+    bool carry_seed = getenv("GGML_SPEC_CARRY") != nullptr;
+    std::vector<std::vector<std::pair<llama_pos, llama_token>>> carry_pred;
     double tm_process = 0, tm_draft = 0, tm_dft_decode = 0, tm_dft_sample = 0;
     long   tm_steps = 0;
 
@@ -1085,6 +1091,10 @@ protected:
         }
 
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
+
+        if ((int32_t) carry_pred.size() != (int32_t) n_seq) {
+            carry_pred.assign(n_seq, {});
+        }
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
@@ -1313,6 +1323,48 @@ public:
                     return false;
                 }
                 store_context_features(seq_id, n_chunk);
+            }
+        }
+
+        if (carry_seed) {
+            // capture the target's per-position predictions for carry-over into the next draft block
+            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(this->params.ctx_tgt)));
+            for (int32_t k = 0; k < n_tokens; ++k) {
+                if (!batch_in.tokens[k].output) {
+                    continue;
+                }
+                const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
+                if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+                    continue;
+                }
+                const float * logits = llama_get_logits_ith(this->params.ctx_tgt, k);
+                if (!logits) {
+                    continue;
+                }
+                llama_token best = 0;
+                float best_v = logits[0];
+                for (int32_t v = 1; v < n_vocab; ++v) {
+                    if (logits[v] > best_v) {
+                        best_v = logits[v];
+                        best   = v;
+                    }
+                }
+                auto & cp = carry_pred[seq_id];
+                const llama_pos pos_pred = batch_in.tokens[k].pos[0] + 1;
+                bool replaced = false;
+                for (auto & pr : cp) {
+                    if (pr.first == pos_pred) {
+                        pr.second = best;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) {
+                    cp.push_back({ pos_pred, best });
+                }
+                if ((int32_t) cp.size() > 64) {
+                    cp.erase(cp.begin(), cp.begin() + (cp.size() - 64));
+                }
             }
         }
 
@@ -1711,6 +1763,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
             ema_len[seq_id] = (float) params.n_max; // fresh warm start per request
+            if (seq_id < (llama_seq_id) carry_pred.size()) {
+                carry_pred[seq_id].clear();
+            }
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1758,7 +1813,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             depth_hist[(size_t) n_draft]++;
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
+                llama_token seed_tok = mask_token_id;
+                if (i == 0) {
+                    seed_tok = dp.id_last;
+                } else if (carry_seed && seq_id >= 0 && seq_id < (llama_seq_id) carry_pred.size()) {
+                    for (const auto & pr : carry_pred[seq_id]) {
+                        if (pr.first == n + i) {
+                            seed_tok = pr.second;
+                            break;
+                        }
+                    }
+                }
+                batch.add(seed_tok, n + i, seq_id, false);
             }
         }
 
