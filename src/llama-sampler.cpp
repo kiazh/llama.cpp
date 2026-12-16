@@ -2838,6 +2838,10 @@ struct llama_sampler_penalties : public llama_sampler_backend {
     // a frequency map to count token occurrences
     std::unordered_map<llama_token, int> token_count;
 
+    // dense mirror of token_count for fast candidate scans (GGML_SMPL_NO_PEN_DENSE disables)
+    std::vector<int32_t> token_count_dense;
+    bool token_count_out_of_range = false;
+
     // backend graph inputs
     ggml_tensor * inp_token_ids = nullptr;
     ggml_tensor * inp_counts    = nullptr;
@@ -2851,8 +2855,10 @@ struct llama_sampler_penalties : public llama_sampler_backend {
 
     void copy_state(const llama_sampler_penalties & src) {
         // note: inp_token_ids/inp_counts belong to the current sampling graph
-        prev        = src.prev;
-        token_count = src.token_count;
+        prev                    = src.prev;
+        token_count             = src.token_count;
+        token_count_dense       = src.token_count_dense;
+        token_count_out_of_range = src.token_count_out_of_range;
     }
 
     static bool is_disabled(
@@ -2880,9 +2886,23 @@ struct llama_sampler_penalties : public llama_sampler_backend {
         , penalty_repeat  (penalty_repeat)
         , penalty_freq    (penalty_freq)
         , penalty_present (penalty_present)
-        , prev            (penalty_last_n) {
+        , prev            (penalty_last_n)
+        , token_count_dense(n_vocab > 0 ? (size_t) n_vocab : 0, 0) {
     }
 };
+
+static inline void llama_sampler_penalties_apply_one(
+        llama_token_data & c, int count,
+        float repeat, float freq, float present) {
+    // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
+    // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
+    if (c.logit <= 0) {
+        c.logit *= repeat;
+    } else {
+        c.logit /= repeat;
+    }
+    c.logit -= float(count) * freq + float(count > 0) * present;
+}
 
 static const char * llama_sampler_penalties_name(const struct llama_sampler * smpl) {
     auto * ctx = (llama_sampler_penalties *) smpl->ctx;
@@ -2896,6 +2916,11 @@ static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_to
     }
 
     ctx->token_count[token]++;
+    if (token >= 0 && token < ctx->n_vocab) {
+        ctx->token_count_dense[token]++;
+    } else {
+        ctx->token_count_out_of_range = true;
+    }
 
     // if the ring buffer is full, remove the oldest token
     if (ctx->prev.size() >= (size_t) ctx->penalty_last_n) {
@@ -2904,6 +2929,11 @@ static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_to
         ctx->token_count[old]--;
         if (ctx->token_count[old] == 0) {
             ctx->token_count.erase(old);
+        }
+        if (old >= 0 && old < ctx->n_vocab) {
+            ctx->token_count_dense[old]--;
+        } else {
+            ctx->token_count_out_of_range = true;
         }
     }
 
@@ -2927,6 +2957,27 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
+    static const bool pen_dense_on = getenv("GGML_SMPL_NO_PEN_DENSE") == nullptr;
+    if (pen_dense_on && !ctx->token_count_out_of_range &&
+            ctx->n_vocab > 0 && (int32_t) ctx->token_count_dense.size() == ctx->n_vocab) {
+        const int32_t * dense = ctx->token_count_dense.data();
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            llama_token_data & c = cur_p->data[i];
+            const llama_token id = c.id;
+            if (id < 0 || id >= ctx->n_vocab) {
+                continue;
+            }
+            const int count = dense[id];
+            if (count == 0) {
+                continue;
+            }
+            assert(count > 0 && count <= ctx->penalty_last_n);
+            llama_sampler_penalties_apply_one(c, count, ctx->penalty_repeat, ctx->penalty_freq, ctx->penalty_present);
+        }
+        cur_p->sorted = false;
+        return;
+    }
+
     // Apply frequency and presence penalties to the cur_p
     for (size_t i = 0; i < cur_p->size; ++i) {
         const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
@@ -2937,16 +2988,7 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         const int count = token_iter->second;
 
         assert(count > 0 && count <= ctx->penalty_last_n);
-
-        // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
-        // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
-        } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
-        }
-
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        llama_sampler_penalties_apply_one(cur_p->data[i], count, ctx->penalty_repeat, ctx->penalty_freq, ctx->penalty_present);
     }
 
     cur_p->sorted = false;
@@ -2956,6 +2998,8 @@ static void llama_sampler_penalties_reset(struct llama_sampler * smpl) {
     auto * ctx = (llama_sampler_penalties *) smpl->ctx;
     ctx->prev.clear();
     ctx->token_count.clear();
+    std::fill(ctx->token_count_dense.begin(), ctx->token_count_dense.end(), 0);
+    ctx->token_count_out_of_range = false;
 }
 
 static struct llama_sampler * llama_sampler_penalties_clone(const struct llama_sampler * smpl) {
@@ -2971,8 +3015,10 @@ static struct llama_sampler * llama_sampler_penalties_clone(const struct llama_s
     {
         auto * result_ctx = (llama_sampler_penalties *) result->ctx;
 
-        result_ctx->prev        = ctx->prev;
-        result_ctx->token_count = ctx->token_count;
+        result_ctx->prev                    = ctx->prev;
+        result_ctx->token_count             = ctx->token_count;
+        result_ctx->token_count_dense       = ctx->token_count_dense;
+        result_ctx->token_count_out_of_range = ctx->token_count_out_of_range;
     }
 
     return result;

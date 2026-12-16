@@ -188,6 +188,74 @@ static void test_penalties(
     tester.check();
 }
 
+static void test_penalties_dense_edges() {
+    const float eps = 1e-6f;
+
+    // duplicates, out-of-range candidates, zero/positive/negative logits, ring eviction
+    {
+        auto * sampler = llama_sampler_init_penalties(8, 3, 1.2f, 0.5f, 0.25f);
+        for (llama_token t : {3, 3, 2}) {
+            llama_sampler_accept(sampler, t);
+        }
+        std::vector<llama_token_data> cur = {
+            {3, -2.0f, 0.0f}, {0, 1.0f, 0.0f}, {3, 0.5f, 0.0f}, {99, 2.0f, 0.0f}, {2, 0.0f, 0.0f},
+        };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, true };
+        llama_sampler_apply(sampler, &cur_p);
+        GGML_ASSERT(!cur_p.sorted);
+        GGML_ASSERT(cur_p.size == 5);
+        GGML_ASSERT(fabsf(cur_p.data[0].logit - (-3.65f)) < eps);
+        GGML_ASSERT(fabsf(cur_p.data[1].logit - 1.0f) < eps);
+        GGML_ASSERT(fabsf(cur_p.data[2].logit - (0.5f/1.2f - 1.25f)) < eps);
+        GGML_ASSERT(fabsf(cur_p.data[3].logit - 2.0f) < eps);
+        GGML_ASSERT(fabsf(cur_p.data[4].logit - (-0.75f)) < eps);
+        llama_sampler_free(sampler);
+    }
+
+    // out-of-range accepted token while it is still inside penalty_last_n
+    {
+        auto * sampler = llama_sampler_init_penalties(4, 2, 1.2f, 0.5f, 0.25f);
+        llama_sampler_accept(sampler, 99);
+        std::vector<llama_token_data> cur = { {99, 2.0f, 0.0f}, {1, 1.0f, 0.0f} };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(sampler, &cur_p);
+        GGML_ASSERT(fabsf(cur_p.data[0].logit - (2.0f/1.2f - 0.75f)) < eps);
+        GGML_ASSERT(fabsf(cur_p.data[1].logit - 1.0f) < eps);
+        llama_sampler_free(sampler);
+    }
+
+    // clone copies the dense state and reset clears it
+    {
+        auto * sampler = llama_sampler_init_penalties(4, 2, 1.2f, 0.5f, 0.25f);
+        llama_sampler_accept(sampler, 1);
+        llama_sampler_accept(sampler, 2);
+        auto * clone = llama_sampler_clone(sampler);
+        llama_sampler_accept(sampler, 3);
+        std::vector<llama_token_data> a = { {1, 1.0f, 0.0f}, {2, 1.0f, 0.0f}, {3, 1.0f, 0.0f} };
+        std::vector<llama_token_data> b = a;
+        llama_token_data_array pa = { a.data(), a.size(), -1, false };
+        llama_token_data_array pb = { b.data(), b.size(), -1, false };
+        llama_sampler_apply(sampler, &pa);
+        llama_sampler_apply(clone, &pb);
+        const float penalized = 1.0f/1.2f - 0.75f;
+        GGML_ASSERT(fabsf(pa.data[0].logit - 1.0f) < eps);
+        GGML_ASSERT(fabsf(pa.data[1].logit - penalized) < eps);
+        GGML_ASSERT(fabsf(pa.data[2].logit - penalized) < eps);
+        GGML_ASSERT(fabsf(pb.data[0].logit - penalized) < eps);
+        GGML_ASSERT(fabsf(pb.data[1].logit - penalized) < eps);
+        GGML_ASSERT(fabsf(pb.data[2].logit - 1.0f) < eps);
+        llama_sampler_reset(sampler);
+        std::vector<llama_token_data> c = { {1, 1.0f, 0.0f}, {2, 1.0f, 0.0f}, {3, 1.0f, 0.0f} };
+        llama_token_data_array pc = { c.data(), c.size(), -1, false };
+        llama_sampler_apply(sampler, &pc);
+        for (const auto & entry : c) {
+            GGML_ASSERT(fabsf(entry.logit - 1.0f) < eps);
+        }
+        llama_sampler_free(clone);
+        llama_sampler_free(sampler);
+    }
+}
+
 static void test_dry(
     const std::vector<float> & probs, const std::vector<llama_token> & last_tokens,
     const std::vector<float> & expected_probs, float dry_multiplier, float dry_base,
@@ -384,6 +452,7 @@ int main(void) {
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0},             {0.000011f, 0.249997f, 0.249997f, 0.249997f, 0.249997f}, 1.0f, 5.0f, 5.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2},       {0.000023f, 0.000023f, 0.000023f, 0.499966f, 0.499966f}, 1.0f, 5.0f, 5.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, {0.000000f, 0.000023f, 0.000023f, 0.499977f, 0.499977f}, 1.0f, 5.0f, 5.0f);
+    test_penalties_dense_edges();
 
 
     test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1}, {0.25f, 0.25f, 0.25f, 0.25f}, 1.0f, 1.1f, 2, 4, {});
