@@ -3560,6 +3560,7 @@ private:
     static inline double srv_tm_acc_clone_us = 0, srv_tm_acc_sample_us = 0, srv_tm_acc_tail_us = 0;
     static inline long   srv_tm_steps = 0;
     static inline int    srv_gap_ms = getenv("GGML_SRV_GAP_MS") ? atoi(getenv("GGML_SRV_GAP_MS")) : 0;
+    static inline const bool srv_always_clone_sampler = getenv("GGML_SRV_ALWAYS_CLONE_SAMPLER") != nullptr;
 
     struct srv_guard {
         double * acc;
@@ -4980,10 +4981,18 @@ private:
 
             // verify and try to accept the draft
             {
-                const int64_t _t_clone0 = srv_timing_on ? ggml_time_us() : 0;
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
                 int64_t _t_tail0 = 0;
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
-                if (srv_timing_on) { srv_tm_acc_clone_us += (double) (ggml_time_us() - _t_clone0); }
+                common_sampler_ptr smpl_save;
+                if (use_ckpt_tgt || srv_always_clone_sampler) {
+                    const int64_t _t_clone0 = srv_timing_on ? ggml_time_us() : 0;
+                    smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                    if (srv_timing_on) { srv_tm_acc_clone_us += (double) (ggml_time_us() - _t_clone0); }
+                }
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5014,11 +5023,6 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
-
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
                     if (use_ckpt_tgt) {
@@ -5043,6 +5047,7 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        GGML_ASSERT(smpl_save);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
                         if (srv_timing_on && _t_tail0 > 0) { srv_tm_acc_tail_us += (double) (ggml_time_us() - _t_tail0); _t_tail0 = 0; }
 
