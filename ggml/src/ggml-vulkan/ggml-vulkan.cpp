@@ -10193,6 +10193,19 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    static const bool fa_trace = getenv("GGML_VK_FA_TRACE") != nullptr;
+    if (fa_trace) {
+        static std::set<std::string> fa_trace_seen;
+        char fa_key[256];
+        snprintf(fa_key, sizeof(fa_key), "%d/Br%u/Bc%u/rs%u/shm%u/gqa%u/tok%u/N%u/rows%u/kv%u/f32acc%d",
+                 (int) tuning_params.path, tuning_params.block_rows, tuning_params.block_cols,
+                 tuning_params.row_split, (unsigned) tuning_params.shmem_staging,
+                 gqa_ratio, gqa_tok, N, (unsigned) neq1, (unsigned) KV, (int) f32acc);
+        if (fa_trace_seen.insert(fa_key).second) {
+            fprintf(stderr, "[FA-TRACE] %s%s", fa_key, "\n");
+        }
+    }
+
     if (is_intel && gqa_ratio > 1 && tuning_params.path == FA_SCALAR && tuning_params.row_split == 8) {
         // More lanes per row improve grouped decode throughput.
         tuning_params.row_split = 4;
