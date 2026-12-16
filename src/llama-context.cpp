@@ -4171,12 +4171,19 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     file.write_u32((uint32_t) n_token_count);
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
-    // save the context state using stream saving
-    llama_io_write_file io(&file);
-    state_seq_write_data(io, seq_id, 0);
+    // save the context state: batch all tensor reads into one host buffer, then write it once
+    llama_io_write_dummy size_io(false);
+    const size_t state_size = state_seq_write_data(size_io, seq_id, 0);
+    std::unique_ptr<uint8_t[]> state_data(new uint8_t[state_size]);
+    {
+        llama_io_write_host io(state_data.get(), state_size);
+        const size_t written = state_seq_write_data(io, seq_id, 0);
+        GGML_ASSERT(written == state_size);
+    }
+    file.write_raw(state_data.get(), state_size);
 
     const size_t res = file.tell();
-    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + state_size);
 
     return res;
 }
