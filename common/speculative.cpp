@@ -1014,6 +1014,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
+    // host phase timers (env GGML_SPEC_TIMING=1): accumulate wall time in draft()/process() sub-phases
+    bool   spec_timing = getenv("GGML_SPEC_TIMING") != nullptr;
+    double tm_process = 0, tm_draft = 0, tm_dft_decode = 0, tm_dft_sample = 0;
+    long   tm_steps = 0;
+
+    struct tm_guard {
+        double * acc;
+        bool on;
+        std::chrono::steady_clock::time_point t0;
+        tm_guard(double * a, bool o) : acc(a), on(o), t0(std::chrono::steady_clock::now()) {}
+        ~tm_guard() {
+            if (on) {
+                *acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        }
+    };
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1195,6 +1212,8 @@ public:
     }
 
     bool process(const common_batch & batch_in) override {
+        tm_guard tm_g(spec_timing ? &tm_process : nullptr, spec_timing);
+
         if (batch_in.size() <= 0) {
             return true;
         }
@@ -1652,12 +1671,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // adaptive draft depth (env GGML_SPEC_ADAPTIVE=1): per-seq EMA of tokens produced per step
+    // decides whether the deepest draft slot is still paying for itself
+    bool                adaptive = false;
+    float               adaptive_decay = 0.9f; // env GGML_SPEC_ADAPTIVE_DECAY
+    float               adaptive_frac  = 0.80f; // env GGML_SPEC_ADAPTIVE_FRAC
+    std::vector<float>  ema_len;   // tokens per step, bonus token included
+    std::vector<long>   depth_hist; // blocks drafted per depth, for tuning
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+
+        adaptive = getenv("GGML_SPEC_ADAPTIVE") != nullptr;
+        if (const char * d = getenv("GGML_SPEC_ADAPTIVE_DECAY")) {
+            adaptive_decay = std::clamp((float) atof(d), 0.0f, 0.99f);
+        }
+        if (const char * f = getenv("GGML_SPEC_ADAPTIVE_FRAC")) {
+            adaptive_frac = std::clamp((float) atof(f), 0.0f, 1.0f);
+        }
+        ema_len.assign(n_seq, (float) params.draft.n_max); // warm start: full depth until proven otherwise
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1666,19 +1702,34 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+
+        depth_hist.assign((size_t) n_max + 2, 0);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            ema_len[seq_id] = (float) params.n_max; // fresh warm start per request
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (adaptive && !is_other && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            // the target always yields the bonus token after the accepted draft prefix
+            const float len = 1.0f + (float) n_accepted;
+            ema_len[seq_id] = adaptive_decay*ema_len[seq_id] + (1.0f - adaptive_decay)*len;
+        }
+
+        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        tm_guard tm_g(spec_timing ? &tm_draft : nullptr, spec_timing);
 
         batch.clear();
 
@@ -1697,9 +1748,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+            int32_t n_draft = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+            if (adaptive && ema_len[seq_id] < adaptive_frac*(float) params.n_max) {
+                // the deepest slot keeps dying: give it up, the verify row costs the same either way
+                n_draft = std::min(n_draft, std::max(1, params.n_max - 1));
+            }
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
+            depth_hist[(size_t) n_draft]++;
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
@@ -1711,11 +1767,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret;
+        {
+            tm_guard g(spec_timing ? &tm_dft_decode : nullptr, spec_timing);
+            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
+
+        tm_guard tm_sample_g(spec_timing ? &tm_dft_sample : nullptr, spec_timing);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
@@ -1802,6 +1864,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dp.result_q->clear();
                 }
             }
+        }
+
+        if (spec_timing && ++tm_steps % 64 == 0) {
+            const double n = (double) tm_steps;
+            fprintf(stderr, "[SPEC-TIMING] steps=%ld process=%.2fms draft=%.2fms dft_decode=%.2fms dft_sample=%.2fms per step\n",
+                    tm_steps, tm_process / n, tm_draft / n, tm_dft_decode / n, tm_dft_sample / n);
+            if (adaptive) {
+                std::string h;
+                for (size_t i = 0; i < depth_hist.size(); ++i) {
+                    h += string_format(" %zu:%ld", i, depth_hist[i]);
+                }
+                fprintf(stderr, "[SPEC-ADAPTIVE] decay=%.2f depth_hist:%s\n", (double) adaptive_decay, h.c_str());
+            }
+            fflush(stderr);
         }
     }
 };
