@@ -2957,6 +2957,35 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
+    static const bool pen_fast_on = getenv("GGML_SMPL_NO_PEN_FAST") == nullptr;
+    if (pen_fast_on && !ctx->token_count_out_of_range && ctx->n_vocab > 0 &&
+            cur_p->size == (size_t) ctx->n_vocab && !ctx->token_count.empty()) {
+        // Fast path: the full-vocab candidate array is in token-id order before any
+        // reordering sampler. Touch only the penalized tokens (token_count keys) and
+        // verify identity at each touched position; otherwise fall back to the full scan.
+        bool identity_ok = true;
+        for (const auto & kv : ctx->token_count) {
+            const llama_token id = kv.first;
+            if (id < 0 || id >= ctx->n_vocab || cur_p->data[id].id != id) {
+                identity_ok = false;
+                break;
+            }
+        }
+        if (identity_ok) {
+            for (const auto & kv : ctx->token_count) {
+                const llama_token id = kv.first;
+                const int count = kv.second;
+                if (count <= 0) {
+                    continue;
+                }
+                assert(count <= ctx->penalty_last_n);
+                llama_sampler_penalties_apply_one(cur_p->data[id], count, ctx->penalty_repeat, ctx->penalty_freq, ctx->penalty_present);
+            }
+            cur_p->sorted = false;
+            return;
+        }
+    }
+
     static const bool pen_dense_on = getenv("GGML_SMPL_NO_PEN_DENSE") == nullptr;
     if (pen_dense_on && !ctx->token_count_out_of_range &&
             ctx->n_vocab > 0 && (int32_t) ctx->token_count_dense.size() == ctx->n_vocab) {
